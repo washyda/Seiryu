@@ -83,10 +83,11 @@ pub async fn create_task(
         return Err(AppError::BadRequest("任务名称不能为空".to_string()));
     }
     let rel = sanitize_script_path(&req.script_path)?;
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
     let dup_exists: Option<(String,)> =
         sqlx::query_as("SELECT id FROM tasks WHERE script_path = ?")
             .bind(&rel)
-            .fetch_optional(&state.pool)
+            .fetch_optional(&mut *tx)
             .await?;
     if dup_exists.is_some() {
         return Err(AppError::Conflict(format!("该脚本路径已关联定时任务: {rel}")));
@@ -122,7 +123,7 @@ pub async fn create_task(
     let now = Utc::now().to_rfc3339();
     let timeout_secs = match req.timeout_secs {
         Some(t) => t.max(0),
-        None => resolve_default_timeout(&state.pool).await,
+        None => resolve_default_timeout(&mut *tx).await,
     };
 
     sqlx::query(
@@ -138,8 +139,10 @@ pub async fn create_task(
     .bind(timeout_secs)
     .bind(&now)
     .bind(&now)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
+
+    tx.commit().await?;
 
     state.scheduler.reload();
 

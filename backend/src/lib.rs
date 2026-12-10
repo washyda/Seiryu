@@ -23,6 +23,7 @@ use crate::error::AppResult;
 
 #[derive(Clone)]
 pub struct AppState {
+    _instance_lock: Arc<std::fs::File>,
     pub pool: SqlitePool,
     pub config: Arc<AppConfig>,
     pub auth: Arc<AuthService>,
@@ -43,7 +44,18 @@ impl AppState {
         tokio::fs::create_dir_all(config.scripts_dir()).await?;
         tokio::fs::create_dir_all(config.logs_dir()).await?;
 
+        // Startup recovery is exclusive to the owner of this data directory.
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
+            .open(config.data_dir.join(".seiryu.lock"))?;
+        lock.try_lock().map_err(|e| match e {
+            std::fs::TryLockError::WouldBlock => crate::error::AppError::Conflict(
+                "数据目录已被另一个 Seiryu 实例使用".into()),
+            std::fs::TryLockError::Error(error) => error.into(),
+        })?;
+        api::subscriptions::cleanup_abandoned_staging(&config.scripts_dir())?;
         let pool = db::init_db(&config.db_path()).await?;
+        db::recover_interrupted(&pool).await?;
+        api::subscriptions::recover_publications(&pool, &config.scripts_dir()).await?;
         let auth = Arc::new(AuthService::init(&pool, config.jwt_secret.clone()).await?);
         let config = Arc::new(config);
         let log_hub = Arc::new(LogHub::new());
@@ -65,6 +77,7 @@ impl AppState {
         let gc = Arc::new(GcService::new(pool.clone(), Arc::clone(&config)));
 
         Ok(Self {
+            _instance_lock: Arc::new(lock),
             pool,
             config,
             auth,

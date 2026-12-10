@@ -93,21 +93,17 @@ pub fn parse_script_metadata(content: &str) -> ScriptMetadata {
     meta
 }
 
-/// Cleans trailing comments or extra tokens after a 5 or 6 field cron expression
+/// Cleans trailing comments or extra tokens after a cron expression
 /// (e.g. `0 8 * * * jd_sign.py` -> `0 8 * * *`).
 fn extract_cron_fields(raw: &str) -> String {
     let stripped = raw.trim().trim_matches('"').trim_matches('\'');
     let parts: Vec<&str> = stripped.split_whitespace().collect();
-    if parts.len() >= 6 {
-        let six = parts[..6].join(" ");
-        if normalize_cron_expr(&six).is_ok() {
-            return six;
-        }
-    }
-    if parts.len() >= 5 {
-        let five = parts[..5].join(" ");
-        if normalize_cron_expr(&five).is_ok() {
-            return five;
+    for count in [7, 6, 5] {
+        if let Some(fields) = parts.get(..count) {
+            let expr = fields.join(" ");
+            if normalize_cron_expr(&expr).is_ok() {
+                return expr;
+            }
         }
     }
     stripped.to_string()
@@ -170,7 +166,7 @@ pub fn normalize_cron_expr(expr: &str) -> AppResult<String> {
         6 | 7 => trimmed.to_string(),
         n => {
             return Err(AppError::BadRequest(format!(
-                "Invalid cron expression '{trimmed}': expected 5 or 6 fields, got {n}"
+                "Invalid cron expression '{trimmed}': expected 5, 6 or 7 fields, got {n}"
             )));
         }
     };
@@ -188,8 +184,18 @@ pub fn parse_schedule(expr: &str) -> AppResult<Schedule> {
 }
 
 pub fn next_run_after(expr: &str, after: DateTime<Local>) -> AppResult<Option<DateTime<Local>>> {
-    let schedule = parse_schedule(expr)?;
-    Ok(schedule.after(&after).next())
+    let parts: Vec<_> = expr.split_whitespace().collect();
+    if let [minute, hour, dom, month, dow] = parts.as_slice() {
+        // Vixie cron uses a union when neither day field starts with a wildcard.
+        let restricted = |day: &str| !day.starts_with(['*', '?']);
+        if restricted(dom) && restricted(dow) {
+            let by_date = parse_schedule(&format!("{minute} {hour} {dom} {month} *"))?;
+            let by_weekday = parse_schedule(&format!("{minute} {hour} * {month} {dow}"))?;
+            return Ok(by_date.after(&after).next().into_iter()
+                .chain(by_weekday.after(&after).next()).min());
+        }
+    }
+    Ok(parse_schedule(expr)?.after(&after).next())
 }
 
 /// Validates and normalizes a relative script path so it stays strictly inside `data/scripts/`.
@@ -236,12 +242,26 @@ pub fn normalize_existing_script_path(input: &str) -> AppResult<String> {
         return Err(AppError::BadRequest("Script path cannot be empty".to_string()));
     }
 
+    // These internal directories can contain undo records while publication is in flight.
+    let stage = clean_parts[0].strip_prefix(".seiryu-stage-").is_some_and(|suffix|
+        suffix.len() == 6 && suffix.bytes().all(|c| c.is_ascii_alphanumeric()));
+    if stage || [".seiryu-publish-", ".seiryu-gc-"].iter().any(|prefix|
+        clean_parts[0].strip_prefix(prefix).is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+    ) {
+        return Err(AppError::BadRequest("脚本路径属于订阅发布工作目录".into()));
+    }
     Ok(clean_parts.join("/"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn script_header_preserves_year() {
+        let meta = parse_script_metadata("# @cron: 0 0 8 1 1 * 2028");
+        assert_eq!(meta.cron.as_deref(), Some("0 0 8 1 1 * 2028"));
+    }
 
     #[test]
     fn parses_qinglong_headers() {
@@ -301,6 +321,16 @@ print("hi")
         }
         assert!(normalize_cron_expr("0 8 * * 8").is_err());
         assert_eq!(normalize_cron_expr("0 0 8 * * 1").unwrap(), "0 0 8 * * 1");
+    }
+
+    #[test]
+    fn unix_day_fields_match_either_restricted_day() {
+        use chrono::TimeZone;
+        let at = |month, day| Local.with_ymd_and_hms(2026, month, day, 8, 0, 0).unwrap();
+        assert_eq!(next_run_after("0 8 1 * 1", at(12, 10)).unwrap(), Some(at(12, 14)));
+        assert_eq!(next_run_after("0 8 1 * 1", at(11, 30)).unwrap(), Some(at(12, 1)));
+        assert_eq!(next_run_after("0 8 */2 * 1", at(12, 10)).unwrap(), Some(at(12, 21)));
+        assert_eq!(next_run_after("0 0 8 1 * MON", at(5, 1)).unwrap(), Some(at(6, 1)));
     }
 
     #[test]

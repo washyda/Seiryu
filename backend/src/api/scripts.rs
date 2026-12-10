@@ -39,6 +39,8 @@ pub struct SaveScriptRequest {
     pub runtime: Option<String>,
     #[serde(default)]
     pub create_task: Option<bool>,
+    #[serde(default)]
+    pub create_only: bool,
 }
 
 #[derive(Serialize)]
@@ -144,12 +146,11 @@ pub async fn save_script(
 ) -> AppResult<Json<SaveScriptResponse>> {
     let rel = sanitize_script_path(&req.path)?;
     let abs = state.config.scripts_dir().join(&rel);
-    let existed_before = abs.exists();
-
-    if let Some(parent) = abs.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let existed_before = abs.try_exists()?;
+    if req.create_only && existed_before {
+        return Err(AppError::Conflict(format!("脚本路径已存在: {rel}")));
     }
-    tokio::fs::write(&abs, req.content.as_bytes()).await?;
 
     let metadata = parse_script_metadata(&req.content);
     let runtime = req
@@ -177,9 +178,12 @@ pub async fn save_script(
     let now = Utc::now().to_rfc3339();
     let existing: Option<Task> = sqlx::query_as("SELECT * FROM tasks WHERE script_path = ?")
         .bind(&rel)
-        .fetch_optional(&state.pool)
+        .fetch_optional(&mut *tx)
         .await?;
 
+    if req.create_only && existing.is_some() {
+        return Err(AppError::Conflict(format!("脚本路径已有关联任务: {rel}")));
+    }
     let task: Option<Task> = match existing {
         Some(old) => {
             let (name, cron_expr, timeout_secs) = if old.cron_locked != 0 {
@@ -201,13 +205,13 @@ pub async fn save_script(
             .bind(timeout_secs)
             .bind(&now)
             .bind(&old.id)
-            .execute(&state.pool)
+            .execute(&mut *tx)
             .await?;
 
             Some(
                 sqlx::query_as::<_, Task>("SELECT * FROM tasks WHERE id = ?")
                     .bind(&old.id)
-                    .fetch_one(&state.pool)
+                    .fetch_one(&mut *tx)
                     .await?,
             )
         }
@@ -225,7 +229,7 @@ pub async fn save_script(
                 let name = metadata.name.clone().unwrap_or(default_name);
                 let timeout_secs = match metadata.timeout_secs {
                     Some(t) => t,
-                    None => resolve_default_timeout(&state.pool).await,
+                    None => resolve_default_timeout(&mut *tx).await,
                 };
 
                 sqlx::query(
@@ -240,13 +244,13 @@ pub async fn save_script(
                 .bind(timeout_secs)
                 .bind(&now)
                 .bind(&now)
-                .execute(&state.pool)
+                .execute(&mut *tx)
                 .await?;
 
                 Some(
                     sqlx::query_as::<_, Task>("SELECT * FROM tasks WHERE id = ?")
                         .bind(&id)
-                        .fetch_one(&state.pool)
+                        .fetch_one(&mut *tx)
                         .await?,
                 )
             } else {
@@ -254,6 +258,38 @@ pub async fn save_script(
             }
         }
     };
+
+    if let Some(parent) = abs.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    if req.create_only {
+        use tokio::io::AsyncWriteExt;
+
+        let mut file = tokio::fs::File::create_new(&abs).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                AppError::Conflict(format!("脚本路径已存在: {rel}"))
+            } else {
+                e.into()
+            }
+        })?;
+        let write = async {
+            file.write_all(req.content.as_bytes()).await?;
+            file.flush().await
+        }.await;
+        if let Err(error) = write {
+            drop(file);
+            let _ = tokio::fs::remove_file(&abs).await;
+            return Err(error.into());
+        }
+    } else {
+        tokio::fs::write(&abs, req.content.as_bytes()).await?;
+    }
+    if let Err(error) = tx.commit().await {
+        if req.create_only {
+            let _ = tokio::fs::remove_file(&abs).await;
+        }
+        return Err(error.into());
+    }
 
     let mut precache_triggered = false;
     if let Some(ref t) = task {
@@ -285,31 +321,16 @@ pub async fn delete_script(
     Query(query): Query<ScriptPathQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
     let rel = normalize_existing_script_path(&query.path)?;
-    let abs = state.config.scripts_dir().join(&rel);
-
-    if let Some(task) = sqlx::query_as::<_, Task>("SELECT * FROM tasks WHERE script_path = ?")
-        .bind(&rel)
-        .fetch_optional(&state.pool)
-        .await?
-    {
-        let _ = state.runner.kill_task(&task.id).await;
-        sqlx::query("DELETE FROM tasks WHERE id = ?")
-            .bind(&task.id)
-            .execute(&state.pool)
-            .await?;
-        let _ = tokio::fs::remove_dir_all(state.config.logs_dir().join(&task.id)).await;
-    }
-
-    let _ = sqlx::query("DELETE FROM subscription_files WHERE rel_path = ?")
-        .bind(&rel)
-        .execute(&state.pool)
-        .await;
-
-    if abs.exists() {
-        tokio::fs::remove_file(&abs).await?;
-    }
-
-    state.scheduler.reload();
+    let path = rel.clone();
+    tokio::spawn(async move {
+        let id = super::subscriptions::delete_script_file(&state.pool, &state.config, path).await?;
+        if let Some(id) = id {
+            state.runner.kill_task(&id).await?;
+            let _ = tokio::fs::remove_dir_all(state.config.logs_dir().join(id)).await;
+        }
+        state.scheduler.reload();
+        Ok::<_, AppError>(())
+    }).await.map_err(|e| AppError::Internal(e.to_string()))??;
 
     Ok(Json(serde_json::json!({ "deleted": rel })))
 }
@@ -345,33 +366,49 @@ pub async fn rename_script(
     let from_abs = state.config.scripts_dir().join(&from_rel);
     let to_abs = state.config.scripts_dir().join(&to_rel);
 
-    if !from_abs.exists() {
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+    if !from_abs.is_file() {
         return Err(AppError::NotFound(format!("Script not found: {from_rel}")));
     }
-    if to_abs.exists() {
+    let reserved: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM tasks WHERE script_path = ?)
+             OR EXISTS(SELECT 1 FROM subscription_files WHERE rel_path = ?)",
+    )
+    .bind(&to_rel)
+    .bind(&to_rel)
+    .fetch_one(&mut *tx)
+    .await?;
+    if reserved || to_abs.symlink_metadata().is_ok() {
         return Err(AppError::Conflict(format!("Target already exists: {to_rel}")));
     }
-    if let Some(parent) = to_abs.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    tokio::fs::rename(&from_abs, &to_abs).await?;
 
-    let now = Utc::now().to_rfc3339();
-    let new_rt = detect_runtime(&to_rel);
-    // Detach renamed scripts from subscription management so subsequent syncs never delete user-renamed tasks
-    let _ = sqlx::query(
+    sqlx::query(
         "UPDATE tasks SET script_path = ?, runtime = ?, subscription_id = NULL, cron_locked = 1, updated_at = ? WHERE script_path = ?",
     )
     .bind(&to_rel)
-    .bind(&new_rt)
-    .bind(&now)
+    .bind(detect_runtime(&to_rel))
+    .bind(Utc::now().to_rfc3339())
     .bind(&from_rel)
-    .execute(&state.pool)
-    .await;
-    let _ = sqlx::query("DELETE FROM subscription_files WHERE rel_path = ?")
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM subscription_files WHERE rel_path = ?")
         .bind(&from_rel)
-        .execute(&state.pool)
-        .await;
+        .execute(&mut *tx)
+        .await?;
+    if let Some(parent) = to_abs.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    // Finish the move and commit together even if the HTTP request is cancelled.
+    tokio::spawn(async move {
+        std::fs::rename(&from_abs, &to_abs)?;
+        if let Err(error) = tx.commit().await {
+            std::fs::rename(&to_abs, &from_abs)?;
+            return Err(AppError::Database(error));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
 
     state.scheduler.reload();
     Ok(Json(serde_json::json!({ "from": from_rel, "to": to_rel })))

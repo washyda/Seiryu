@@ -92,6 +92,7 @@ function loaderFor(file) {
 }
 function scan(file) {
   const abs = path.resolve(file);
+  if (path.extname(abs).toLowerCase() === ".json") return;
   if (visited.has(abs) || !fs.existsSync(abs)) return;
   visited.add(abs);
   const tr = new Bun.Transpiler({ loader: loaderFor(abs) });

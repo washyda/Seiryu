@@ -4,7 +4,6 @@ use axum::{Json, extract::State};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::SqlitePool;
 
 use crate::AppState;
 use crate::core::gc::{GcStatus, current_rss_bytes};
@@ -171,11 +170,11 @@ pub async fn clear_login_logs(State(state): State<AppState>) -> AppResult<Json<V
     Ok(Json(json!({ "cleared": true })))
 }
 
-pub async fn resolve_default_timeout(pool: &SqlitePool) -> i64 {
+pub async fn resolve_default_timeout<'a>(db: impl sqlx::Executor<'a, Database = sqlx::Sqlite>) -> i64 {
     sqlx::query_scalar::<_, String>(
         "SELECT value FROM settings WHERE key = 'default_timeout_secs'",
     )
-    .fetch_optional(pool)
+    .fetch_optional(db)
     .await
     .ok()
     .flatten()

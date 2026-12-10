@@ -140,10 +140,10 @@ impl CronScheduler {
                                                 "Scheduled subscription sync succeeded"
                                             );
                                         }
-                                        Err(AppError::Conflict(_)) => {
+                                        Err(AppError::Conflict(reason)) => {
                                             tracing::warn!(
                                                 subscription = %sub.name,
-                                                "Skipping scheduled subscription sync because another sync acquired the lock"
+                                                %reason, "Scheduled subscription sync conflicted"
                                             );
                                         }
                                         Err(e) => {

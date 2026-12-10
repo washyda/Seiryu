@@ -967,3 +967,47 @@ async fn subscription_isolation_cron_lock_mutex_size_cap_cleanup_and_bun_env() {
         Some(srv.state.config.effective_bun_cache_dir().to_string_lossy().as_ref())
     );
 }
+
+#[tokio::test]
+async fn extensionless_subscription_keeps_legacy_task_through_concurrent_edits() {
+    let srv = TestServer::start().await;
+    let token = srv.setup_admin().await;
+    let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/download", source.local_addr().unwrap());
+    let app = Router::new().route("/download", get(|| async { "echo hello" }));
+    tokio::spawn(async move { axum::serve(source, app).await.unwrap() });
+    let base = format!("{}/api/v1/subscriptions", srv.base_url);
+    let sub: Value = srv.client.post(&base).bearer_auth(&token)
+        .json(&json!({"name":"previous","url":url})).send().await.unwrap().json().await.unwrap();
+    let endpoint = format!("{base}/{}", sub["id"].as_str().unwrap());
+    let sync = || srv.client.post(format!("{endpoint}/sync")).bearer_auth(&token).send();
+    let first: Value = sync().await.unwrap().json().await.unwrap();
+    let path = first["synced_scripts"][0].as_str().unwrap();
+    let old_path = path.strip_suffix("script.sh").unwrap().to_owned() + "previous.sh";
+    let root = srv.state.config.scripts_dir();
+    std::fs::rename(root.join(path), root.join(&old_path)).unwrap();
+    let mut tx = srv.state.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    sqlx::query("UPDATE subscription_files SET rel_path=? WHERE rel_path=?")
+        .bind(&old_path).bind(path).execute(&mut *tx).await.unwrap();
+    let task: String = sqlx::query_scalar("UPDATE tasks SET script_path=? WHERE script_path=? RETURNING id")
+        .bind(&old_path).bind(path).fetch_one(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO task_runs (id,task_id,trigger_type,status,started_at,log_path) VALUES ('history',?,'manual','success','now','log')")
+        .bind(&task).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let lock = srv.state.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let patch = |value| srv.client.patch(&endpoint).bearer_auth(&token).json(&value).send();
+    let (a, b, ()) = tokio::join!(patch(json!({"name":"current"})), patch(json!({"enabled":false})), async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        lock.commit().await.unwrap();
+    });
+    assert!(a.unwrap().status().is_success());
+    assert!(b.unwrap().status().is_success());
+    let second: Value = sync().await.unwrap().json().await.unwrap();
+    assert_eq!(second["subscription"]["name"], "current");
+    assert_eq!(second["subscription"]["enabled"], 0);
+    assert_eq!(second["synced_scripts"][0], old_path);
+    let retained: String = sqlx::query_scalar("SELECT task_id FROM task_runs WHERE id='history'")
+        .fetch_one(&srv.state.pool).await.unwrap();
+    assert_eq!(retained, task);
+}

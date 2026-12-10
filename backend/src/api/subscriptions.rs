@@ -1,3 +1,8 @@
+mod journal;
+mod publish;
+
+pub(crate) use publish::{delete_script_file, recover_publications, cleanup_abandoned_staging};
+use publish::{StagedSync, publish};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -16,11 +21,9 @@ use sqlx::SqlitePool;
 use tokio::process::Command;
 
 use crate::AppState;
-use crate::api::system::resolve_default_timeout;
 use crate::config::AppConfig;
-use crate::core::parser::{normalize_cron_expr, normalize_existing_script_path, parse_script_metadata, sanitize_script_path};
+use crate::core::parser::{normalize_cron_expr, sanitize_script_path};
 use crate::core::runner::TaskRunner;
-use crate::core::runtime::detect_runtime;
 use crate::error::{AppError, AppResult};
 use crate::models::Subscription;
 
@@ -203,9 +206,10 @@ pub async fn update_subscription(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<UpdateSubscriptionRequest>,
 ) -> AppResult<Json<Subscription>> {
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
     let existing: Subscription = sqlx::query_as("SELECT * FROM subscriptions WHERE id = ?")
         .bind(&id)
-        .fetch_optional(&state.pool)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Subscription not found: {id}")))?;
 
@@ -266,13 +270,14 @@ pub async fn update_subscription(
     .bind(enabled)
     .bind(&now)
     .bind(&id)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
 
     let updated: Subscription = sqlx::query_as("SELECT * FROM subscriptions WHERE id = ?")
         .bind(&id)
-        .fetch_one(&state.pool)
+        .fetch_one(&mut *tx)
         .await?;
+    tx.commit().await?;
     state.scheduler.reload();
     Ok(Json(updated))
 }
@@ -284,43 +289,8 @@ pub async fn delete_subscription(
     let _guard = try_acquire_sub_lock(&state.active_subs, &id)
         .ok_or_else(|| AppError::Conflict("该订阅正在同步中，请等待完成后再删除".to_string()))?;
 
-    let exists: Option<(String,)> = sqlx::query_as("SELECT id FROM subscriptions WHERE id = ?")
-        .bind(&id)
-        .fetch_optional(&state.pool)
-        .await?;
-    if exists.is_none() {
-        return Err(AppError::NotFound(format!("Subscription not found: {id}")));
-    }
-
-    let tracked_files: Vec<String> =
-        sqlx::query_scalar("SELECT rel_path FROM subscription_files WHERE subscription_id = ?")
-            .bind(&id)
-            .fetch_all(&state.pool)
-            .await?;
-
-    let owned_tasks: Vec<String> =
-        sqlx::query_scalar("SELECT id FROM tasks WHERE subscription_id = ?")
-            .bind(&id)
-            .fetch_all(&state.pool)
-            .await?;
-
-    for task_id in owned_tasks {
-        let _ = state.runner.kill_task(&task_id).await;
-        let _ = sqlx::query("DELETE FROM tasks WHERE id = ?")
-            .bind(&task_id)
-            .execute(&state.pool)
-            .await;
-        let _ = tokio::fs::remove_dir_all(state.config.logs_dir().join(&task_id)).await;
-    }
-
-    sqlx::query("DELETE FROM subscriptions WHERE id = ?")
-        .bind(&id)
-        .execute(&state.pool)
-        .await?;
-
-    for rel_path in tracked_files {
-        remove_script_if_unreferenced(&state.pool, &state.config, &rel_path).await;
-    }
+    let result = publish(&state.pool, &state.config, &id, StagedSync::new(&state.config)?, true).await?;
+    result.cleanup_removed(&state.runner, &state.config).await;
 
     let repo_dir = state.config.repos_dir().join(&id);
     if repo_dir.exists() {
@@ -370,54 +340,36 @@ pub async fn execute_subscription_sync(
     active_subs: &Arc<DashMap<String, ()>>,
     sub: &Subscription,
 ) -> AppResult<Vec<String>> {
-    validate_subscription_target(&sub.sub_type, &sub.url, &sub.branch, &sub.proxy_url)?;
     let _guard = try_acquire_sub_lock(active_subs, &sub.id)
         .ok_or_else(|| AppError::Conflict("该订阅正在同步中，请稍候再试".to_string()))?;
+    // Manual requests and scheduled jobs may have read their snapshot before a source edit.
+    let sub: Subscription = sqlx::query_as("SELECT * FROM subscriptions WHERE id = ?")
+        .bind(&sub.id).fetch_optional(pool).await?
+        .ok_or_else(|| AppError::NotFound("订阅已删除".into()))?;
+    validate_subscription_target(&sub.sub_type, &sub.url, &sub.branch, &sub.proxy_url)?;
+    sqlx::query("UPDATE subscriptions SET status = 'syncing', updated_at = ? WHERE id = ?")
+        .bind(Utc::now().to_rfc3339()).bind(&sub.id).execute(pool).await?;
 
-    let now = Utc::now().to_rfc3339();
-    let _ = sqlx::query("UPDATE subscriptions SET status = 'syncing', updated_at = ? WHERE id = ?")
-        .bind(&now)
-        .bind(&sub.id)
-        .execute(pool)
-        .await;
-
-    let result: AppResult<_> = async {
-        let (synced_scripts, all_files, log_msg) = match sub.sub_type.as_str() {
-            "repo" => sync_git_repo(pool, config, sub).await?,
-            _ => sync_single_file(pool, config, sub).await?,
+    let result = async {
+        let staged = match sub.sub_type.as_str() {
+            "repo" => sync_git_repo(config, &sub).await?,
+            _ => sync_single_file(pool, config, &sub).await?,
         };
-        reconcile_subscription_artifacts(pool, config, runner, &sub.id, &all_files, &synced_scripts)
-            .await?;
+        publish(pool, config, &sub.id, staged, false).await
+    }.await;
 
-        // Precache only after manifests and supporting modules have reached their final paths.
-        let tasks: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT id, script_path, runtime FROM tasks WHERE subscription_id = ?",
-        )
-        .bind(&sub.id)
-        .fetch_all(pool)
-        .await?;
-        for (id, path, runtime) in tasks {
-            tokio::spawn(TaskRunner::precache_task(pool.clone(), Arc::clone(config), id, path, runtime));
-        }
-        Ok((synced_scripts, log_msg))
-    }
-    .await;
-
-    let done_at = Utc::now().to_rfc3339();
     match result {
-        Ok((synced_scripts, log_msg)) => {
-            sqlx::query(
-                "UPDATE subscriptions SET status = 'success', last_sync_at = ?, last_log = ?, updated_at = ? WHERE id = ?",
-            )
-            .bind(&done_at)
-            .bind(&log_msg)
-            .bind(&done_at)
-            .bind(&sub.id)
-            .execute(pool)
-            .await?;
-            Ok(synced_scripts)
+        Ok(result) => {
+            result.cleanup_removed(runner, config).await;
+            let mut paths = Vec::new();
+            for (id, path, runtime) in result.tasks {
+                paths.push(path.clone());
+                tokio::spawn(TaskRunner::precache_task(pool.clone(), Arc::clone(config), id, path, runtime));
+            }
+            Ok(paths)
         }
         Err(e) => {
+            let done_at = Utc::now().to_rfc3339();
             let err_msg = e.to_string();
             let _ = sqlx::query(
                 "UPDATE subscriptions SET status = 'failed', last_sync_at = ?, last_log = ?, updated_at = ? WHERE id = ?",
@@ -505,18 +457,7 @@ pub(crate) fn repo_alias(url: &str, branch: &str, fallback_name: &str) -> String
     }
 }
 
-fn single_file_rel_path(sub: &Subscription) -> AppResult<String> {
-    let filename = sub
-        .url
-        .split('?')
-        .next()
-        .unwrap_or(&sub.url)
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty() && s.contains('.'))
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("{}.sh", slugify(&sub.name)));
-
+async fn single_file_rel_path(pool: &SqlitePool, sub: &Subscription) -> AppResult<String> {
     let short_id: String = sub
         .id
         .chars()
@@ -533,128 +474,29 @@ fn single_file_rel_path(sub: &Subscription) -> AppResult<String> {
     } else {
         format!("sub_{short_id}")
     };
-    sanitize_script_path(&format!("subs/{dir_slug}/{filename}"))
-}
-
-async fn write_regular_file(abs: &Path, bytes: &[u8]) -> AppResult<()> {
-    if let Some(parent) = abs.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+    let dir = format!("subs/{dir_slug}");
+    let filename = sub.url.split('?').next()
+        .and_then(|url| url.rsplit('/').next())
+        .filter(|name| name.contains('.'));
+    if let Some(filename) = filename {
+        return sanitize_script_path(&format!("{dir}/{filename}"));
     }
-    if let Ok(meta) = tokio::fs::symlink_metadata(abs).await {
-        if meta.file_type().is_symlink() {
-            tokio::fs::remove_file(abs).await?;
-        }
-    }
-    tokio::fs::write(abs, bytes).await?;
-    Ok(())
-}
-
-async fn remove_script_if_unreferenced(pool: &SqlitePool, config: &AppConfig, rel_path: &str) {
-    let still_used: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM subscription_files WHERE rel_path = ?")
-            .bind(rel_path)
-            .fetch_one(pool)
-            .await
-            .unwrap_or(0);
-    if still_used > 0 {
-        return;
-    }
-    let manual_task_uses: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tasks WHERE script_path = ? AND subscription_id IS NULL",
+    // Extensionless URLs used the editable display name in older installations.
+    // Keep that exact registered path (and consequently task ID and run history).
+    let registered: Option<String> = sqlx::query_scalar(
+        "SELECT rel_path FROM subscription_files WHERE subscription_id = ?
+         UNION SELECT script_path FROM tasks WHERE subscription_id = ?",
     )
-    .bind(rel_path)
-    .fetch_one(pool)
-    .await
-    .unwrap_or(0);
-    if manual_task_uses > 0 {
-        return;
-    }
-    let Ok(safe_rel) = normalize_existing_script_path(rel_path) else {
-        return;
-    };
-    let scripts_dir = config.scripts_dir();
-    let abs = scripts_dir.join(&safe_rel);
-    if let Err(e) = tokio::fs::remove_file(&abs).await {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!(path = %abs.display(), error = %e, "Failed to remove orphaned subscription script");
-            return;
-        }
-    }
-    let mut cur = abs.parent();
-    while let Some(dir) = cur {
-        if dir == scripts_dir || !dir.starts_with(&scripts_dir) {
-            break;
-        }
-        if tokio::fs::remove_dir(dir).await.is_err() {
-            break;
-        }
-        cur = dir.parent();
-    }
+    .bind(&sub.id)
+    .bind(&sub.id)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .find(|p: &String| Path::new(p).parent() == Some(Path::new(&dir)));
+    sanitize_script_path(&registered.unwrap_or_else(|| format!("{dir}/script.sh")))
 }
 
-async fn reconcile_subscription_artifacts(
-    pool: &SqlitePool,
-    config: &AppConfig,
-    runner: &TaskRunner,
-    sub_id: &str,
-    all_files: &[String],
-    synced_tasks: &[String],
-) -> AppResult<()> {
-    let new_files: HashSet<&str> = all_files.iter().map(String::as_str).collect();
-    let new_tasks: HashSet<&str> = synced_tasks.iter().map(String::as_str).collect();
-
-    let prev_files: Vec<String> =
-        sqlx::query_scalar("SELECT rel_path FROM subscription_files WHERE subscription_id = ?")
-            .bind(sub_id)
-            .fetch_all(pool)
-            .await?;
-
-    let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM subscription_files WHERE subscription_id = ?")
-        .bind(sub_id)
-        .execute(&mut *tx)
-        .await?;
-    for rel in &new_files {
-        sqlx::query(
-            "INSERT OR IGNORE INTO subscription_files (subscription_id, rel_path) VALUES (?, ?)",
-        )
-        .bind(sub_id)
-        .bind(*rel)
-        .execute(&mut *tx)
-        .await?;
-    }
-    tx.commit().await?;
-
-    for old_rel in prev_files {
-        if !new_files.contains(old_rel.as_str()) {
-            remove_script_if_unreferenced(pool, config, &old_rel).await;
-        }
-    }
-
-    let owned_tasks: Vec<(String, String)> =
-        sqlx::query_as("SELECT id, script_path FROM tasks WHERE subscription_id = ?")
-            .bind(sub_id)
-            .fetch_all(pool)
-            .await?;
-    for (task_id, script_path) in owned_tasks {
-        if !new_tasks.contains(script_path.as_str()) {
-            let _ = runner.kill_task(&task_id).await;
-            let _ = sqlx::query("DELETE FROM tasks WHERE id = ?")
-                .bind(&task_id)
-                .execute(pool)
-                .await;
-            let _ = tokio::fs::remove_dir_all(config.logs_dir().join(&task_id)).await;
-        }
-    }
-
-    Ok(())
-}
-
-async fn sync_single_file(
-    pool: &SqlitePool,
-    config: &Arc<AppConfig>,
-    sub: &Subscription,
-) -> AppResult<(Vec<String>, Vec<String>, String)> {
+async fn sync_single_file(pool: &SqlitePool, config: &AppConfig, sub: &Subscription) -> AppResult<StagedSync> {
     let fetch_url = apply_proxy(&sub.proxy_url, &sub.url);
     let mut resp = crate::core::notify::shared_http_client()
         .get(&fetch_url)
@@ -700,19 +542,15 @@ async fn sync_single_file(
 
     let content = String::from_utf8(buf)
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-    let rel_path = single_file_rel_path(sub)?;
-    if !upsert_synced_script(pool, config, &sub.id, &rel_path, &content).await? {
-        let log = format!("跳过单文件脚本 {rel_path}：该路径已被手动任务占用");
-        return Ok((Vec::new(), Vec::new(), log));
-    }
-
-    let log = format!("成功拉取单文件脚本 -> {rel_path} ({} 字节)", content.len());
-    Ok((vec![rel_path.clone()], vec![rel_path], log))
+    let rel_path = single_file_rel_path(pool, sub).await?;
+    let mut staged = StagedSync::new(config)?;
+    staged.add(rel_path, content.as_bytes(), true).await?;
+    Ok(staged)
 }
 
 const GIT_TIMEOUT_SECS: u64 = 120;
 
-async fn run_git_checked(args: &[&str], context: &str) -> AppResult<()> {
+async fn run_git_checked(args: &[&str], context: &str) -> AppResult<Vec<u8>> {
     let mut cmd = Command::new("git");
     // Disable symlink materialization across clone, fetch, and reset operations
     cmd.args(["-c", "core.symlinks=false"])
@@ -733,14 +571,10 @@ async fn run_git_checked(args: &[&str], context: &str) -> AppResult<()> {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(AppError::Internal(format!("{context} 失败: {stderr}")));
     }
-    Ok(())
+    Ok(output.stdout)
 }
 
-async fn sync_git_repo(
-    pool: &SqlitePool,
-    config: &Arc<AppConfig>,
-    sub: &Subscription,
-) -> AppResult<(Vec<String>, Vec<String>, String)> {
+async fn sync_git_repo(config: &AppConfig, sub: &Subscription) -> AppResult<StagedSync> {
     let clone_url = apply_proxy(&sub.proxy_url, &sub.url);
     let repo_dir = config.repos_dir().join(&sub.id);
     tokio::fs::create_dir_all(config.repos_dir()).await?;
@@ -786,15 +620,14 @@ async fn sync_git_repo(
         run_git_checked(&clone_args, "git clone").await?;
     }
 
-    sync_repo_worktree(pool, config, sub, &repo_dir).await
+    stage_repo_worktree(config, sub, &repo_dir).await
 }
 
-pub(crate) async fn sync_repo_worktree(
-    pool: &SqlitePool,
-    config: &Arc<AppConfig>,
+async fn stage_repo_worktree(
+    config: &AppConfig,
     sub: &Subscription,
     repo_dir: &Path,
-) -> AppResult<(Vec<String>, Vec<String>, String)> {
+) -> AppResult<StagedSync> {
     let wl = if sub.whitelist.is_empty() {
         None
     } else {
@@ -812,10 +645,18 @@ pub(crate) async fn sync_repo_worktree(
         )
     };
 
+    // With core.symlinks=false the worktree presents a link as a regular file.
+    // The index retains the original Git mode, even in that checkout.
+    let index = run_git_checked(
+        &["-C", &repo_dir.to_string_lossy(), "ls-files", "--stage", "-z"],
+        "git ls-files",
+    ).await?;
+    let tracked: HashSet<&[u8]> = index.split(|&b| b == 0)
+        .filter(|entry| entry.starts_with(b"100644 ") || entry.starts_with(b"100755 "))
+        .filter_map(|entry| entry.iter().position(|&b| b == b'\t').map(|tab| &entry[tab+1..]))
+        .collect();
     let alias = repo_alias(&sub.url, &sub.branch, &sub.name);
-    let mut synced_tasks = Vec::new();
-    let mut all_files = Vec::new();
-    let mut skipped_conflicts = Vec::new();
+    let mut staged = StagedSync::new(config)?;
     let mut stack = vec![repo_dir.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
@@ -851,9 +692,11 @@ pub(crate) async fn sync_repo_worktree(
             if !is_support_file {
                 continue;
             }
-            let rel_in_repo = p
-                .strip_prefix(repo_dir)
-                .unwrap_or(&p)
+            let relative = p.strip_prefix(repo_dir).expect("entry inside repository");
+            if !tracked.contains(relative.as_os_str().as_encoded_bytes()) {
+                continue;
+            }
+            let rel_in_repo = relative
                 .to_string_lossy()
                 .replace('\\', "/");
 
@@ -875,111 +718,11 @@ pub(crate) async fn sync_repo_worktree(
                     None => true,
                 };
 
-            if matches_whitelist {
-                let content = tokio::fs::read_to_string(&p).await.map_err(|e| {
-                    AppError::Internal(format!("读取订阅脚本 {rel_in_repo} 失败: {e}"))
-                })?;
-                if upsert_synced_script(pool, config, &sub.id, &target_rel, &content).await? {
-                    synced_tasks.push(target_rel.clone());
-                    all_files.push(target_rel);
-                } else {
-                    skipped_conflicts.push(target_rel);
-                }
-            } else if is_owned_by_manual_task(pool, &target_rel).await? {
-                skipped_conflicts.push(target_rel);
-            } else {
-                let bytes = tokio::fs::read(&p).await?;
-                // Copy supporting modules / config files (e.g. src/core/*.ts, package.json)
-                // without creating scheduled tasks for them.
-                let abs = config.scripts_dir().join(&target_rel);
-                write_regular_file(&abs, &bytes).await?;
-                all_files.push(target_rel);
-            }
+            let bytes = tokio::fs::read(&p).await?;
+            staged.add(target_rel, &bytes, matches_whitelist).await?;
         }
     }
-
-    let mut log = format!(
-        "Git 仓库同步完成（目录 {alias}/）：同步 {} 个文件，更新 {} 个定时任务",
-        all_files.len(),
-        synced_tasks.len()
-    );
-    if !skipped_conflicts.is_empty() {
-        log.push_str(&format!(
-            "；跳过 {} 个与手动任务冲突的路径：{}",
-            skipped_conflicts.len(),
-            skipped_conflicts.join(", ")
-        ));
-    }
-    Ok((synced_tasks, all_files, log))
-}
-
-async fn is_owned_by_manual_task(pool: &SqlitePool, rel_path: &str) -> AppResult<bool> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tasks WHERE script_path = ? AND subscription_id IS NULL",
-    )
-    .bind(rel_path)
-    .fetch_one(pool)
-    .await?;
-    Ok(count > 0)
-}
-
-async fn upsert_synced_script(
-    pool: &SqlitePool,
-    config: &Arc<AppConfig>,
-    subscription_id: &str,
-    rel_path: &str,
-    content: &str,
-) -> AppResult<bool> {
-    if is_owned_by_manual_task(pool, rel_path).await? {
-        tracing::warn!(path = rel_path, "Skipping subscription write because path belongs to a manual task");
-        return Ok(false);
-    }
-
-    let abs = config.scripts_dir().join(rel_path);
-    write_regular_file(&abs, content.as_bytes()).await?;
-
-    let metadata = parse_script_metadata(content);
-    let runtime = detect_runtime(rel_path);
-    let default_name = Path::new(rel_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(rel_path)
-        .to_string();
-    let insert_name = metadata.name.clone().unwrap_or(default_name);
-    let insert_timeout = match metadata.timeout_secs {
-        Some(t) => t,
-        None => resolve_default_timeout(pool).await,
-    };
-    let id = uuid::Uuid::now_v7().to_string();
-    let now = Utc::now().to_rfc3339();
-
-    sqlx::query(
-        "INSERT INTO tasks (id, name, script_path, runtime, cron_expr, enabled, subscription_id, cron_locked, timeout_secs, precache_status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 1, ?, 0, ?, 'idle', ?, ?)
-         ON CONFLICT(script_path) DO UPDATE SET
-             runtime = excluded.runtime,
-             subscription_id = CASE WHEN tasks.subscription_id IS NULL THEN NULL ELSE excluded.subscription_id END,
-             name = CASE WHEN tasks.subscription_id IS NULL OR tasks.cron_locked = 1 THEN tasks.name ELSE COALESCE(?, tasks.name) END,
-             cron_expr = CASE WHEN tasks.subscription_id IS NULL OR tasks.cron_locked = 1 THEN tasks.cron_expr ELSE COALESCE(?, tasks.cron_expr) END,
-             timeout_secs = CASE WHEN tasks.subscription_id IS NULL OR tasks.cron_locked = 1 THEN tasks.timeout_secs ELSE COALESCE(?, tasks.timeout_secs) END,
-             updated_at = excluded.updated_at",
-    )
-    .bind(&id)
-    .bind(&insert_name)
-    .bind(rel_path)
-    .bind(&runtime)
-    .bind(&metadata.cron)
-    .bind(subscription_id)
-    .bind(insert_timeout)
-    .bind(&now)
-    .bind(&now)
-    .bind(&metadata.name)
-    .bind(&metadata.cron)
-    .bind(metadata.timeout_secs)
-    .execute(pool)
-    .await?;
-
-    Ok(true)
+    Ok(staged)
 }
 
 #[cfg(test)]
@@ -1009,11 +752,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn sync_repo_worktree_skips_symlinks() {
-        use super::sync_repo_worktree;
+        use super::{publish, stage_repo_worktree};
         use crate::config::AppConfig;
         use crate::db::init_db;
         use crate::models::Subscription;
         use std::os::unix::fs::symlink;
+        use std::path::Path;
         use std::sync::Arc;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -1027,6 +771,19 @@ mod tests {
             .unwrap();
         symlink(&secret_file, repo_dir.join("leak.ts")).unwrap();
         symlink(&secret_file, repo_dir.join("leak.json")).unwrap();
+
+        let upstream = repo_dir;
+        let repo_dir = tmp.path().join("checkout");
+        let git = |dir: &Path, args: &[&str]| {
+            let result = std::process::Command::new("git").current_dir(dir)
+                .args(args).output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        };
+        git(&upstream, &["init", "-q"]);
+        git(&upstream, &["add", "."]);
+        git(&upstream, &["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "fixture"]);
+        git(tmp.path(), &["-c", "core.symlinks=false", "clone", "-q", upstream.to_str().unwrap(), repo_dir.to_str().unwrap()]);
+        assert!(repo_dir.join("leak.ts").symlink_metadata().unwrap().is_file());
 
         let data_dir = tmp.path().join("data");
         let config = Arc::new(AppConfig {
@@ -1072,11 +829,12 @@ mod tests {
         .await
         .unwrap();
 
-        let (tasks, files, _) = sync_repo_worktree(&pool, &config, &sub, &repo_dir)
+        let staged = stage_repo_worktree(&config, &sub, &repo_dir).await.unwrap();
+        let result = publish(&pool, &config, &sub.id, staged, false)
             .await
             .unwrap();
-        assert_eq!(tasks, vec!["owner_demo_main/safe.sh"]);
-        assert_eq!(files, vec!["owner_demo_main/safe.sh"]);
+        assert_eq!(result.tasks.len(), 1);
+        assert_eq!(result.tasks[0].1, "owner_demo_main/safe.sh");
         assert!(!config.scripts_dir().join("owner_demo_main/leak.ts").exists());
         assert!(!config.scripts_dir().join("owner_demo_main/leak.json").exists());
 
@@ -1098,7 +856,14 @@ mod tests {
         .await
         .unwrap();
 
-        let (_, _, sync_log) = sync_repo_worktree(&pool, &config, &sub, &repo_dir)
+        let helper = "owner_demo_main/settings.json";
+        let local = config.scripts_dir().join(helper);
+        tokio::fs::write(&local, "local").await.unwrap();
+        tokio::fs::write(repo_dir.join("settings.json"), "upstream").await.unwrap();
+        git(&repo_dir, &["add", "settings.json"]);
+        git(&repo_dir, &["add", "manual.sh"]);
+        let staged = stage_repo_worktree(&config, &sub, &repo_dir).await.unwrap();
+        publish(&pool, &config, &sub.id, staged, false)
             .await
             .unwrap();
         let row: (Option<String>, String, Option<String>) = sqlx::query_as(
@@ -1110,10 +875,26 @@ mod tests {
         assert_eq!(row, (None, "MyManual".to_string(), Some("0 12 * * *".to_string())));
         let disk_after = tokio::fs::read_to_string(&manual_disk_path).await.unwrap();
         assert!(disk_after.contains("keep_manual"), "manual script overwritten: {disk_after}");
+        let sync_log: String = sqlx::query_scalar("SELECT last_log FROM subscriptions WHERE id = ?")
+            .bind(&sub.id).fetch_one(&pool).await.unwrap();
         assert!(sync_log.contains("owner_demo_main/manual.sh"), "expected conflict log, got: {sync_log}");
 
-        tokio::fs::write(repo_dir.join("safe.sh"), [0xff]).await.unwrap();
-        let err = sync_repo_worktree(&pool, &config, &sub, &repo_dir).await.unwrap_err();
-        assert!(err.to_string().contains("safe.sh"));
+        assert_eq!(tokio::fs::read_to_string(&local).await.unwrap(), "local");
+        assert!(sync_log.contains(helper));
+        let tracked: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM subscription_files WHERE rel_path = ?)")
+            .bind(helper).fetch_one(&pool).await.unwrap();
+        assert!(!tracked);
+
+        // The root files are scanned before this unreadable nested script.
+        tokio::fs::write(repo_dir.join("safe.sh"), "echo partial").await.unwrap();
+        tokio::fs::write(repo_dir.join("new.sh"), "echo new").await.unwrap();
+        tokio::fs::create_dir(repo_dir.join("nested")).await.unwrap();
+        tokio::fs::write(repo_dir.join("nested/bad.sh"), [0xff]).await.unwrap();
+        git(&repo_dir, &["add", "nested/bad.sh", "new.sh"]);
+        let err = stage_repo_worktree(&config, &sub, &repo_dir).await.unwrap_err();
+        assert!(err.to_string().contains("bad.sh"));
+        assert!(!config.scripts_dir().join("owner_demo_main/new.sh").exists());
+        let safe = tokio::fs::read_to_string(config.scripts_dir().join("owner_demo_main/safe.sh")).await.unwrap();
+        assert!(safe.contains("echo safe"));
     }
 }

@@ -3,6 +3,8 @@ pub mod gc;
 pub mod log_hub;
 pub mod notify;
 pub mod parser;
+#[cfg(target_os = "linux")]
+pub(crate) mod process_recovery;
 pub mod runner;
 pub mod runtime;
 pub mod scheduler;

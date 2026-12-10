@@ -31,35 +31,42 @@ pub async fn init_db(db_path: &Path) -> AppResult<SqlitePool> {
         .await
         .map_err(|e| AppError::Internal(format!("Migration failed: {e}")))?;
 
+    Ok(pool)
+}
+
+pub(crate) async fn recover_interrupted(pool: &SqlitePool) -> AppResult<()> {
+    #[cfg(target_os = "linux")]
+    crate::core::process_recovery::stop_interrupted(pool).await?;
+
     // Mark any leftover 'running'/'syncing' states from an abrupt crash cleanly
     let now = chrono::Utc::now().to_rfc3339();
     sqlx::query(
         "UPDATE task_runs SET status = 'killed', finished_at = ? WHERE status = 'running'",
     )
     .bind(&now)
-    .execute(&pool)
+    .execute(pool)
     .await?;
 
     sqlx::query(
         "UPDATE tasks SET last_status = 'killed', updated_at = ? WHERE last_status = 'running'",
     )
     .bind(&now)
-    .execute(&pool)
+    .execute(pool)
     .await?;
 
     sqlx::query(
         "UPDATE tasks SET precache_status = 'idle', updated_at = ? WHERE precache_status = 'running'",
     )
     .bind(&now)
-    .execute(&pool)
+    .execute(pool)
     .await?;
 
     sqlx::query(
         "UPDATE subscriptions SET status = 'failed', last_log = '服务重启中断了上次同步', updated_at = ? WHERE status = 'syncing'",
     )
     .bind(&now)
-    .execute(&pool)
+    .execute(pool)
     .await?;
 
-    Ok(pool)
+    Ok(())
 }

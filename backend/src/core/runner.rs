@@ -429,8 +429,12 @@ impl TaskRunner {
 
         let pid = child.id();
         if let Some(p) = pid {
-            let _ = sqlx::query("UPDATE task_runs SET pid = ? WHERE id = ?")
-                .bind(p as i64)
+            #[cfg(target_os = "linux")]
+            let identity = super::process_recovery::identity(p).ok();
+            #[cfg(not(target_os = "linux"))]
+            let identity: Option<String> = None;
+            let _ = sqlx::query("UPDATE task_runs SET pid = ?, process_identity = ? WHERE id = ?")
+                .bind(p as i64).bind(identity)
                 .bind(&run_id)
                 .execute(&self.pool)
                 .await;

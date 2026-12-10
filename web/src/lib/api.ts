@@ -163,10 +163,10 @@ export const api = {
   listScripts: () => request<ScriptEntry[]>('/scripts'),
   getScriptContent: (path: string) =>
     request<ScriptContentResponse>(`/scripts/content?path=${encodeURIComponent(path)}`),
-  saveScript: (path: string, content: string, runtime?: string, create_task?: boolean) =>
+  saveScript: (path: string, content: string, runtime?: string, create_task?: boolean, create_only?: boolean) =>
     request<SaveScriptResponse>('/scripts/content', {
       method: 'PUT',
-      body: JSON.stringify({ path, content, runtime, create_task })
+      body: JSON.stringify({ path, content, runtime, create_task, create_only })
     }),
   deleteScript: (path: string) =>
     request<{ deleted: string }>(`/scripts?path=${encodeURIComponent(path)}`, {

@@ -121,6 +121,7 @@ export default function ScriptsPage({
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const reqIdRef = useRef(0);
+  const editVersion = useRef(0);
 
   const [newOpen, setNewOpen] = useState(false);
   const [newPath, setNewPath] = useState('daily/checkin.ts');
@@ -137,9 +138,15 @@ export default function ScriptsPage({
 
   const openScript = async (path: string) => {
     const reqId = ++reqIdRef.current;
+    const version = editVersion.current;
     try {
       const res = await api.getScriptContent(path);
       if (reqId !== reqIdRef.current) return;
+      if (version !== editVersion.current) {
+        message.info('已保留刚输入的修改，取消切换脚本');
+        return;
+      }
+      reqIdRef.current += 1;
       setCurrentPath(res.path);
       setContent(res.content);
       setMetadata(res.metadata);
@@ -192,20 +199,17 @@ export default function ScriptsPage({
 
   const treeData = useMemo(() => buildDirectoryTree(filtered), [filtered]);
 
-  const handleSave = async (
-    pathOverride?: string,
-    contentOverride?: string,
-    createTask?: boolean
-  ) => {
-    const targetPath = pathOverride ?? currentPath;
-    const targetContent = contentOverride ?? content;
-    if (!targetPath || saving) return null;
+  const handleSave = async (createTask?: boolean) => {
+    if (!currentPath || saving) return null;
+    const documentId = reqIdRef.current;
+    const version = editVersion.current;
     setSaving(true);
     try {
-      const res = await api.saveScript(targetPath, targetContent, undefined, createTask);
+      const res = await api.saveScript(currentPath, content, undefined, createTask);
+      if (documentId !== reqIdRef.current) return null;
       setMetadata(res.metadata);
       setLinkedTask(res.task);
-      setDirty(false);
+      if (version === editVersion.current) setDirty(false);
       if (res.precache_triggered) {
         message.success('已保存，正在后台预热 Bun 依赖');
       } else if (res.task) {
@@ -214,7 +218,7 @@ export default function ScriptsPage({
         message.success('文件已保存（未关联定时任务）');
       }
       await refreshList();
-      return res.task;
+      return documentId === reqIdRef.current && version === editVersion.current ? res.task : null;
     } catch (err) {
       message.error(err instanceof ApiError ? err.message : '保存失败');
       return null;
@@ -225,7 +229,7 @@ export default function ScriptsPage({
 
   const handleRun = async () => {
     let task = linkedTask;
-    if (dirty || !task) task = await handleSave(undefined, undefined, !task ? true : undefined);
+    if (dirty || !task) task = await handleSave(!task ? true : undefined);
     if (!task) return;
     try {
       const res = await api.runTask(task.id);
@@ -258,11 +262,24 @@ export default function ScriptsPage({
     }
     const ext = clean.split('.').pop()?.toLowerCase() as 'ts' | 'js' | 'sh' | undefined;
     const initial = TEMPLATES[ext && ext in TEMPLATES ? ext : newLang];
-    reqIdRef.current += 1;
-    setNewOpen(false);
-    setCurrentPath(clean);
-    setContent(initial);
-    await handleSave(clean, initial);
+    if (saving) return;
+    setSaving(true);
+    try {
+      const res = await api.saveScript(clean, initial, undefined, undefined, true);
+      reqIdRef.current += 1;
+      setCurrentPath(res.path);
+      setContent(initial);
+      setLinkedTask(res.task);
+      setMetadata(res.metadata);
+      setDirty(false);
+      setNewOpen(false);
+      message.success('脚本已创建');
+      await refreshList();
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : '创建失败');
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleRename = async () => {
@@ -292,15 +309,19 @@ export default function ScriptsPage({
 
   const handleDelete = async () => {
     if (!currentPath) return;
+    const documentId = reqIdRef.current;
+    const version = editVersion.current;
     try {
       await api.deleteScript(currentPath);
-      reqIdRef.current += 1;
-      setCurrentPath('');
-      setContent('');
-      setLinkedTask(null);
-      setDirty(false);
+      if (documentId === reqIdRef.current && version === editVersion.current) {
+        reqIdRef.current += 1;
+        setCurrentPath('');
+        setContent('');
+        setLinkedTask(null);
+        setDirty(false);
+      }
       message.success('已删除');
-      refreshList();
+      await refreshList();
     } catch (err) {
       message.error(err instanceof ApiError ? err.message : '删除失败');
     }
@@ -435,6 +456,7 @@ export default function ScriptsPage({
               value={content}
               filename={currentPath}
               onChange={(v) => {
+                editVersion.current += 1;
                 setContent(v);
                 setDirty(true);
               }}
@@ -454,6 +476,7 @@ export default function ScriptsPage({
         open={newOpen}
         onCancel={() => setNewOpen(false)}
         onOk={handleCreate}
+        confirmLoading={saving}
         destroyOnClose
       >
         <Space direction="vertical" style={{ width: '100%' }} size={12}>
