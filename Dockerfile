@@ -23,7 +23,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cp /src/backend/target/release/seiryu /tmp/seiryu
 
 # --- Stage 3: Ultra-lean runtime (NO Nginx, NO Python; only tini + seiryu + bun) ---
-FROM oven/bun:slim AS bun-bin
+FROM docker.io/oven/bun:slim AS bun-bin
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
