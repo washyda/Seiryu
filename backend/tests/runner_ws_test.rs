@@ -151,7 +151,7 @@ printf "\033[32mGREEN_OK\033[0m\n"
         .bearer_auth(&token)
         .json(&json!({
             "path": "slow_timeout.sh",
-            "content": "#!/usr/bin/env bash\n# @timeout 1\necho start_timeout\nsleep 15\n"
+            "content": "#!/usr/bin/env bash\n# @timeout 1\necho start_timeout\nsleep 15 &\n"
         }))
         .send()
         .await
@@ -203,7 +203,7 @@ printf "\033[32mGREEN_OK\033[0m\n"
         .bearer_auth(&token)
         .json(&json!({
             "path": "hang_kill.sh",
-            "content": "#!/usr/bin/env bash\n(sleep 20) &\necho spawned_child\nwait\n"
+            "content": "#!/usr/bin/env bash\n(sleep 20) &\necho spawned_child\n"
         }))
         .send()
         .await

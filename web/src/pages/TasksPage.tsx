@@ -61,7 +61,10 @@ export default function TasksPage({ onOpenLog, onOpenScript }: TasksPageProps) {
 
   const refresh = async () => {
     try {
-      setTasks(await api.listTasks());
+      const rows = await api.listTasks();
+      setTasks(rows);
+      const ids = new Set(rows.map((row) => row.id));
+      setSelectedRowKeys((keys) => keys.filter((key) => ids.has(String(key))));
     } catch (err) {
       message.error(err instanceof ApiError ? err.message : '加载任务失败');
     } finally {

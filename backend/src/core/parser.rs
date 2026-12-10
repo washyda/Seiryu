@@ -113,6 +113,50 @@ fn extract_cron_fields(raw: &str) -> String {
     stripped.to_string()
 }
 
+// Unix cron numbers Sunday as 0 or 7. Expand ranges before translating so
+// Friday through Sunday (5-7) and stepped ranges keep their original meaning.
+fn unix_weekdays(field: &str) -> AppResult<String> {
+    if matches!(field, "*" | "?") {
+        return Ok(field.to_owned());
+    }
+    let invalid = || AppError::BadRequest(format!("Invalid cron weekday field: {field}"));
+    let weekday = |value: &str| -> AppResult<u8> {
+        match value.to_ascii_lowercase().as_str() {
+            "sun" | "sunday" => Ok(0),
+            "mon" | "monday" => Ok(1),
+            "tue" | "tues" | "tuesday" => Ok(2),
+            "wed" | "wednesday" => Ok(3),
+            "thu" | "thurs" | "thursday" => Ok(4),
+            "fri" | "friday" => Ok(5),
+            "sat" | "saturday" => Ok(6),
+            _ => value.parse().ok().filter(|d| *d <= 7).ok_or_else(invalid),
+        }
+    };
+    let mut days = std::collections::BTreeSet::new();
+    for item in field.split(',') {
+        let (range, step) = match item.split_once('/') {
+            Some((range, step)) => {
+                let step = step.parse::<usize>().ok().filter(|s| *s > 0).ok_or_else(invalid)?;
+                (range, Some(step))
+            }
+            None => (item, None),
+        };
+        let (start, end) = if matches!(range, "*" | "?") {
+            (0, 6)
+        } else if let Some((start, end)) = range.split_once('-') {
+            (weekday(start)?, weekday(end)?)
+        } else {
+            let start = weekday(range)?;
+            (start, if step.is_some() { 7 } else { start })
+        };
+        if start > end {
+            return Err(invalid());
+        }
+        days.extend((start..=end).step_by(step.unwrap_or(1)).map(|d| d % 7 + 1));
+    }
+    Ok(days.into_iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","))
+}
+
 /// Normalizes 5-field standard cron (`min hour dom month dow`) into 6-field (`0 min hour dom month dow`)
 /// expected by the `cron` crate, while accepting 6-field (second-level) and 7-field expressions directly.
 pub fn normalize_cron_expr(expr: &str) -> AppResult<String> {
@@ -122,7 +166,7 @@ pub fn normalize_cron_expr(expr: &str) -> AppResult<String> {
     }
     let parts: Vec<&str> = trimmed.split_whitespace().collect();
     let normalized = match parts.len() {
-        5 => format!("0 {trimmed}"),
+        5 => format!("0 {} {}", parts[..4].join(" "), unix_weekdays(parts[4])?),
         6 | 7 => trimmed.to_string(),
         n => {
             return Err(AppError::BadRequest(format!(
@@ -150,6 +194,15 @@ pub fn next_run_after(expr: &str, after: DateTime<Local>) -> AppResult<Option<Da
 
 /// Validates and normalizes a relative script path so it stays strictly inside `data/scripts/`.
 pub fn sanitize_script_path(input: &str) -> AppResult<String> {
+    let rel = normalize_existing_script_path(input)?;
+    if rel.split('/').any(|part| part.starts_with('.')) {
+        return Err(AppError::BadRequest(format!("脚本路径不能包含隐藏文件或目录: {input}")));
+    }
+    Ok(rel)
+}
+
+// Existing installations may have hidden scripts. Allow reading, renaming and removing them.
+pub fn normalize_existing_script_path(input: &str) -> AppResult<String> {
     let trimmed = input.trim().replace('\\', "/");
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err(AppError::BadRequest("Script path cannot be empty".to_string()));
@@ -233,9 +286,30 @@ print("hi")
     }
 
     #[test]
+    fn five_field_weekdays_use_unix_numbering() {
+        use cron::TimeUnitSpec;
+        for (field, expected) in [
+            ("1", vec![2]),
+            ("0,7", vec![1]),
+            ("1-5", vec![2, 3, 4, 5, 6]),
+            ("5-7", vec![1, 6, 7]),
+            ("0-6/2", vec![1, 3, 5, 7]),
+            ("MON-FRI/2", vec![2, 4, 6]),
+        ] {
+            let schedule = parse_schedule(&format!("0 8 * * {field}")).unwrap();
+            assert_eq!(schedule.days_of_week().iter().collect::<Vec<_>>(), expected);
+        }
+        assert!(normalize_cron_expr("0 8 * * 8").is_err());
+        assert_eq!(normalize_cron_expr("0 0 8 * * 1").unwrap(), "0 0 8 * * 1");
+    }
+
+    #[test]
     fn rejects_path_traversal() {
         assert_eq!(sanitize_script_path("checkin/jd.py").unwrap(), "checkin/jd.py");
         assert_eq!(sanitize_script_path("./demo.sh").unwrap(), "demo.sh");
+        assert!(sanitize_script_path(".hidden.sh").is_err());
+        assert!(sanitize_script_path("daily/.private/test.ts").is_err());
+        assert_eq!(normalize_existing_script_path(".hidden.sh").unwrap(), ".hidden.sh");
         assert!(sanitize_script_path("../etc/passwd").is_err());
         assert!(sanitize_script_path("/etc/passwd").is_err());
         assert!(sanitize_script_path("a/../../b.py").is_err());

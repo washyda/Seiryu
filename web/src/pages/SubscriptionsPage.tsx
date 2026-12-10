@@ -132,9 +132,13 @@ export default function SubscriptionsPage() {
   };
 
   const handleDelete = async (id: string) => {
-    await api.deleteSubscription(id);
-    message.success('已删除');
-    refresh();
+    try {
+      await api.deleteSubscription(id);
+      message.success('已删除');
+      refresh();
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : '删除订阅失败');
+    }
   };
 
   const filtered = subs.filter(

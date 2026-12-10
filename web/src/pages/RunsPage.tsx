@@ -200,8 +200,12 @@ export default function RunsPage() {
                   type="primary"
                   icon={<StopOutlined />}
                   onClick={async () => {
-                    await api.killRun(selectedRun.id);
-                    message.info('已停止');
+                    try {
+                      await api.killRun(selectedRun.id);
+                      message.info('已停止');
+                    } catch (err) {
+                      message.error(err instanceof ApiError ? err.message : '停止运行失败');
+                    }
                   }}
                 >
                   停止

@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { Compartment, EditorState } from '@codemirror/state';
+import { Annotation, Compartment, EditorState, Transaction } from '@codemirror/state';
 import {
   EditorView,
   highlightActiveLine,
@@ -18,6 +18,8 @@ import { tags } from '@lezer/highlight';
 import { javascript } from '@codemirror/lang-javascript';
 import { shell } from '@codemirror/legacy-modes/mode/shell';
 import { useAppTheme } from '../lib/theme';
+
+const externalContent = Annotation.define<boolean>();
 
 interface CodeEditorProps {
   value: string;
@@ -101,7 +103,6 @@ export default function CodeEditor({
   const { isDark } = useAppTheme();
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
-  const langComp = useRef(new Compartment());
   const themeComp = useRef(new Compartment());
   const onChangeRef = useRef(onChange);
   const onSaveRef = useRef(onSave);
@@ -120,7 +121,7 @@ export default function CodeEditor({
         bracketMatching(),
         history(),
         themeComp.current.of(buildTheme(isDark)),
-        langComp.current.of(languageFor(filename)),
+        languageFor(filename),
         keymap.of([
           {
             key: 'Mod-s',
@@ -135,7 +136,7 @@ export default function CodeEditor({
           ...historyKeymap
         ]),
         EditorView.updateListener.of((u) => {
-          if (u.docChanged) {
+          if (u.docChanged && !u.transactions.some((tr) => tr.annotation(externalContent))) {
             onChangeRef.current(u.state.doc.toString());
           }
         })
@@ -149,22 +150,19 @@ export default function CodeEditor({
       viewRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [filename]);
 
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     const cur = view.state.doc.toString();
     if (value !== cur) {
-      view.dispatch({ changes: { from: 0, to: cur.length, insert: value } });
+      view.dispatch({
+        changes: { from: 0, to: cur.length, insert: value },
+        annotations: [externalContent.of(true), Transaction.addToHistory.of(false)]
+      });
     }
   }, [value]);
-
-  useEffect(() => {
-    const view = viewRef.current;
-    if (!view) return;
-    view.dispatch({ effects: langComp.current.reconfigure(languageFor(filename)) });
-  }, [filename]);
 
   useEffect(() => {
     const view = viewRef.current;

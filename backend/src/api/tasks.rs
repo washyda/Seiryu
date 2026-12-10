@@ -29,6 +29,7 @@ pub struct CreateTaskRequest {
 #[derive(Deserialize)]
 pub struct UpdateTaskRequest {
     pub name: Option<String>,
+    #[serde(default, deserialize_with = "crate::api::deserialize_nullable_patch")]
     pub cron_expr: Option<Option<String>>,
     pub enabled: Option<bool>,
     pub pinned: Option<bool>,

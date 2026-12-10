@@ -696,8 +696,12 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                               size="small"
                               checked={app.enabled !== 0}
                               onChange={async (checked) => {
-                                await api.updateApp(app.id, { enabled: checked });
-                                setApps(await api.listApps());
+                                try {
+                                  await api.updateApp(app.id, { enabled: checked });
+                                  setApps(await api.listApps());
+                                } catch (err) {
+                                  message.error(err instanceof ApiError ? err.message : '更新应用状态失败');
+                                }
                               }}
                             />
                           )
@@ -717,9 +721,13 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                               <Popconfirm
                                 title="确认重置密钥？旧密钥将立即失效。"
                                 onConfirm={async () => {
-                                  const res = await api.resetAppSecret(app.id);
-                                  setRevealedToken({ name: res.app.name, token: res.api_token });
-                                  setApps(await api.listApps());
+                                  try {
+                                    const res = await api.resetAppSecret(app.id);
+                                    setRevealedToken({ name: res.app.name, token: res.api_token });
+                                    setApps(await api.listApps());
+                                  } catch (err) {
+                                    message.error(err instanceof ApiError ? err.message : '重置密钥失败');
+                                  }
                                 }}
                               >
                                 <Button type="link" size="small">
@@ -729,8 +737,12 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                               <Popconfirm
                                 title="确认删除此应用？"
                                 onConfirm={async () => {
-                                  await api.deleteApp(app.id);
-                                  setApps(await api.listApps());
+                                  try {
+                                    await api.deleteApp(app.id);
+                                    setApps(await api.listApps());
+                                  } catch (err) {
+                                    message.error(err instanceof ApiError ? err.message : '删除应用失败');
+                                  }
                                 }}
                               >
                                 <Button type="link" size="small" danger>
@@ -947,9 +959,13 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                                   key="del"
                                   title="删除此渠道？"
                                   onConfirm={async () => {
-                                    await api.deleteChannel(ch.id);
-                                    if (editingChId === ch.id) resetNotifyForm();
-                                    setChannels(await api.listChannels());
+                                    try {
+                                      await api.deleteChannel(ch.id);
+                                      if (editingChId === ch.id) resetNotifyForm();
+                                      setChannels(await api.listChannels());
+                                    } catch (err) {
+                                      message.error(err instanceof ApiError ? err.message : '删除通知渠道失败');
+                                    }
                                   }}
                                 >
                                   <Button type="text" size="small" danger icon={<DeleteOutlined />} />
@@ -991,9 +1007,13 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                       <Popconfirm
                         title="确认清空全部登录日志？"
                         onConfirm={async () => {
-                          await api.clearLoginLogs();
-                          setLoginLogs([]);
-                          message.success('已清空');
+                          try {
+                            await api.clearLoginLogs();
+                            setLoginLogs([]);
+                            message.success('已清空');
+                          } catch (err) {
+                            message.error(err instanceof ApiError ? err.message : '清空登录日志失败');
+                          }
                         }}
                       >
                         <Button>清空日志</Button>

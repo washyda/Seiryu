@@ -154,6 +154,15 @@ pub fn build_router(state: AppState) -> Router {
     router
 }
 
+// Serde calls this only when the field is present, including an explicit JSON null.
+fn deserialize_nullable_patch<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    <Option<T> as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
 fn query_param(query: Option<&str>, key: &str) -> Option<String> {
     query?.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
@@ -271,5 +280,22 @@ async fn authenticate_token(
         })
     } else {
         state.auth.verify_token(tok)
+    }
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::{subscriptions::UpdateSubscriptionRequest, tasks::UpdateTaskRequest};
+
+    #[test]
+    fn task_and_subscription_cron_distinguish_absent_null_and_value() {
+        for (json, expected) in [
+            ("{}", None),
+            (r#"{"cron_expr":null}"#, Some(None)),
+            (r#"{"cron_expr":"0 8 * * 1"}"#, Some(Some("0 8 * * 1".to_string()))),
+        ] {
+            assert_eq!(serde_json::from_str::<UpdateTaskRequest>(json).unwrap().cron_expr, expected);
+            assert_eq!(serde_json::from_str::<UpdateSubscriptionRequest>(json).unwrap().cron_expr, expected);
+        }
     }
 }

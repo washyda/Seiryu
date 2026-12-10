@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::AppState;
 use crate::api::system::resolve_default_timeout;
-use crate::core::parser::{ScriptMetadata, parse_script_metadata, sanitize_script_path};
+use crate::core::parser::{ScriptMetadata, normalize_existing_script_path, parse_script_metadata, sanitize_script_path};
 use crate::core::runner::TaskRunner;
 use crate::core::runtime::detect_runtime;
 use crate::error::{AppError, AppResult};
@@ -111,7 +111,7 @@ pub async fn get_script_content(
     State(state): State<AppState>,
     Query(query): Query<ScriptPathQuery>,
 ) -> AppResult<Json<ScriptContentResponse>> {
-    let rel = sanitize_script_path(&query.path)?;
+    let rel = normalize_existing_script_path(&query.path)?;
     let abs = state.config.scripts_dir().join(&rel);
     if !abs.exists() {
         return Err(AppError::NotFound(format!("Script not found: {rel}")));
@@ -284,7 +284,7 @@ pub async fn delete_script(
     State(state): State<AppState>,
     Query(query): Query<ScriptPathQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let rel = sanitize_script_path(&query.path)?;
+    let rel = normalize_existing_script_path(&query.path)?;
     let abs = state.config.scripts_dir().join(&rel);
 
     if let Some(task) = sqlx::query_as::<_, Task>("SELECT * FROM tasks WHERE script_path = ?")
@@ -318,7 +318,7 @@ pub async fn precache_script(
     State(state): State<AppState>,
     Json(req): Json<PrecacheRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let rel = sanitize_script_path(&req.path)?;
+    let rel = normalize_existing_script_path(&req.path)?;
     let task: Task = sqlx::query_as("SELECT * FROM tasks WHERE script_path = ?")
         .bind(&rel)
         .fetch_optional(&state.pool)
@@ -340,7 +340,7 @@ pub async fn rename_script(
     State(state): State<AppState>,
     Json(req): Json<RenameScriptRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let from_rel = sanitize_script_path(&req.from)?;
+    let from_rel = normalize_existing_script_path(&req.from)?;
     let to_rel = sanitize_script_path(&req.to)?;
     let from_abs = state.config.scripts_dir().join(&from_rel);
     let to_abs = state.config.scripts_dir().join(&to_rel);

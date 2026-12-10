@@ -18,7 +18,7 @@ use tokio::process::Command;
 use crate::AppState;
 use crate::api::system::resolve_default_timeout;
 use crate::config::AppConfig;
-use crate::core::parser::{normalize_cron_expr, parse_script_metadata, sanitize_script_path};
+use crate::core::parser::{normalize_cron_expr, normalize_existing_script_path, parse_script_metadata, sanitize_script_path};
 use crate::core::runner::TaskRunner;
 use crate::core::runtime::detect_runtime;
 use crate::error::{AppError, AppResult};
@@ -86,6 +86,7 @@ pub struct UpdateSubscriptionRequest {
     pub whitelist: Option<String>,
     pub blacklist: Option<String>,
     pub proxy_url: Option<String>,
+    #[serde(default, deserialize_with = "crate::api::deserialize_nullable_patch")]
     pub cron_expr: Option<Option<String>>,
     pub enabled: Option<bool>,
 }
@@ -380,16 +381,31 @@ pub async fn execute_subscription_sync(
         .execute(pool)
         .await;
 
-    let result = match sub.sub_type.as_str() {
-        "repo" => sync_git_repo(pool, config, sub).await,
-        _ => sync_single_file(pool, config, sub).await,
-    };
+    let result: AppResult<_> = async {
+        let (synced_scripts, all_files, log_msg) = match sub.sub_type.as_str() {
+            "repo" => sync_git_repo(pool, config, sub).await?,
+            _ => sync_single_file(pool, config, sub).await?,
+        };
+        reconcile_subscription_artifacts(pool, config, runner, &sub.id, &all_files, &synced_scripts)
+            .await?;
+
+        // Precache only after manifests and supporting modules have reached their final paths.
+        let tasks: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT id, script_path, runtime FROM tasks WHERE subscription_id = ?",
+        )
+        .bind(&sub.id)
+        .fetch_all(pool)
+        .await?;
+        for (id, path, runtime) in tasks {
+            tokio::spawn(TaskRunner::precache_task(pool.clone(), Arc::clone(config), id, path, runtime));
+        }
+        Ok((synced_scripts, log_msg))
+    }
+    .await;
 
     let done_at = Utc::now().to_rfc3339();
     match result {
-        Ok((synced_scripts, all_files, log_msg)) => {
-            reconcile_subscription_artifacts(pool, config, runner, &sub.id, &all_files, &synced_scripts)
-                .await?;
+        Ok((synced_scripts, log_msg)) => {
             sqlx::query(
                 "UPDATE subscriptions SET status = 'success', last_sync_at = ?, last_log = ?, updated_at = ? WHERE id = ?",
             )
@@ -553,7 +569,7 @@ async fn remove_script_if_unreferenced(pool: &SqlitePool, config: &AppConfig, re
     if manual_task_uses > 0 {
         return;
     }
-    let Ok(safe_rel) = sanitize_script_path(rel_path) else {
+    let Ok(safe_rel) = normalize_existing_script_path(rel_path) else {
         return;
     };
     let scripts_dir = config.scripts_dir();
@@ -803,18 +819,14 @@ pub(crate) async fn sync_repo_worktree(
     let mut stack = vec![repo_dir.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
-        let Ok(mut rd) = tokio::fs::read_dir(&dir).await else {
-            continue;
-        };
-        while let Ok(Some(entry)) = rd.next_entry().await {
+        let mut rd = tokio::fs::read_dir(&dir).await?;
+        while let Some(entry) = rd.next_entry().await? {
             let p = entry.path();
             let fname = entry.file_name().to_string_lossy().to_string();
             if fname.starts_with('.') || fname == "node_modules" {
                 continue;
             }
-            let Ok(ft) = entry.file_type().await else {
-                continue;
-            };
+            let ft = entry.file_type().await?;
             if ft.is_symlink() {
                 tracing::warn!(path = %p.display(), "Skipping symlink inside subscription repository");
                 continue;
@@ -851,9 +863,7 @@ pub(crate) async fn sync_repo_worktree(
                 }
             }
 
-            let Ok(link_meta) = tokio::fs::symlink_metadata(&p).await else {
-                continue;
-            };
+            let link_meta = tokio::fs::symlink_metadata(&p).await?;
             if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
                 continue;
             }
@@ -866,17 +876,19 @@ pub(crate) async fn sync_repo_worktree(
                 };
 
             if matches_whitelist {
-                if let Ok(content) = tokio::fs::read_to_string(&p).await {
-                    if upsert_synced_script(pool, config, &sub.id, &target_rel, &content).await? {
-                        synced_tasks.push(target_rel.clone());
-                        all_files.push(target_rel);
-                    } else {
-                        skipped_conflicts.push(target_rel);
-                    }
+                let content = tokio::fs::read_to_string(&p).await.map_err(|e| {
+                    AppError::Internal(format!("读取订阅脚本 {rel_in_repo} 失败: {e}"))
+                })?;
+                if upsert_synced_script(pool, config, &sub.id, &target_rel, &content).await? {
+                    synced_tasks.push(target_rel.clone());
+                    all_files.push(target_rel);
+                } else {
+                    skipped_conflicts.push(target_rel);
                 }
             } else if is_owned_by_manual_task(pool, &target_rel).await? {
                 skipped_conflicts.push(target_rel);
-            } else if let Ok(bytes) = tokio::fs::read(&p).await {
+            } else {
+                let bytes = tokio::fs::read(&p).await?;
                 // Copy supporting modules / config files (e.g. src/core/*.ts, package.json)
                 // without creating scheduled tasks for them.
                 let abs = config.scripts_dir().join(&target_rel);
@@ -941,7 +953,7 @@ async fn upsert_synced_script(
     let id = uuid::Uuid::now_v7().to_string();
     let now = Utc::now().to_rfc3339();
 
-    let task_id: String = sqlx::query_scalar(
+    sqlx::query(
         "INSERT INTO tasks (id, name, script_path, runtime, cron_expr, enabled, subscription_id, cron_locked, timeout_secs, precache_status, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, 1, ?, 0, ?, 'idle', ?, ?)
          ON CONFLICT(script_path) DO UPDATE SET
@@ -950,8 +962,7 @@ async fn upsert_synced_script(
              name = CASE WHEN tasks.subscription_id IS NULL OR tasks.cron_locked = 1 THEN tasks.name ELSE COALESCE(?, tasks.name) END,
              cron_expr = CASE WHEN tasks.subscription_id IS NULL OR tasks.cron_locked = 1 THEN tasks.cron_expr ELSE COALESCE(?, tasks.cron_expr) END,
              timeout_secs = CASE WHEN tasks.subscription_id IS NULL OR tasks.cron_locked = 1 THEN tasks.timeout_secs ELSE COALESCE(?, tasks.timeout_secs) END,
-             updated_at = excluded.updated_at
-         RETURNING id",
+             updated_at = excluded.updated_at",
     )
     .bind(&id)
     .bind(&insert_name)
@@ -965,15 +976,8 @@ async fn upsert_synced_script(
     .bind(&metadata.name)
     .bind(&metadata.cron)
     .bind(metadata.timeout_secs)
-    .fetch_one(pool)
+    .execute(pool)
     .await?;
-
-    let pool_clone = pool.clone();
-    let cfg = Arc::clone(config);
-    let sp = rel_path.to_string();
-    tokio::spawn(async move {
-        let _ = TaskRunner::precache_task(pool_clone, cfg, task_id, sp, runtime).await;
-    });
 
     Ok(true)
 }
@@ -1107,5 +1111,9 @@ mod tests {
         let disk_after = tokio::fs::read_to_string(&manual_disk_path).await.unwrap();
         assert!(disk_after.contains("keep_manual"), "manual script overwritten: {disk_after}");
         assert!(sync_log.contains("owner_demo_main/manual.sh"), "expected conflict log, got: {sync_log}");
+
+        tokio::fs::write(repo_dir.join("safe.sh"), [0xff]).await.unwrap();
+        let err = sync_repo_worktree(&pool, &config, &sub, &repo_dir).await.unwrap_err();
+        assert!(err.to_string().contains("safe.sh"));
     }
 }

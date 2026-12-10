@@ -49,6 +49,8 @@ export default function EnvsPage() {
     try {
       const res = await api.listEnvs();
       setItems(res.items);
+      const ids = new Set(res.items.map((row) => row.id));
+      setSelectedRowKeys((keys) => keys.filter((key) => ids.has(String(key))));
       setRules(res.merge_rules);
       setDefaultDelimiter(res.default_delimiter);
     } catch (err) {

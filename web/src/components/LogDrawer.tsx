@@ -132,6 +132,8 @@ export default function LogDrawer({
     try {
       await api.killRun(runId);
       message.info('已发送停止信号');
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : '停止运行失败');
     } finally {
       setKilling(false);
     }

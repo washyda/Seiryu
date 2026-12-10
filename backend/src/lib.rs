@@ -35,7 +35,10 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub async fn bootstrap(config: AppConfig) -> AppResult<Self> {
+    pub async fn bootstrap(mut config: AppConfig) -> AppResult<Self> {
+        // Child processes change working directory. Resolve paths against the startup directory once.
+        config.data_dir = std::path::absolute(&config.data_dir)?;
+        config.bun_cache_dir = Some(std::path::absolute(config.effective_bun_cache_dir())?);
         tokio::fs::create_dir_all(&config.data_dir).await?;
         tokio::fs::create_dir_all(config.scripts_dir()).await?;
         tokio::fs::create_dir_all(config.logs_dir()).await?;

@@ -124,11 +124,14 @@ export const api = {
     }
     return res;
   },
-  changeUsername: (new_username: string, password: string) =>
-    request<AuthResponse>('/auth/username', {
+  changeUsername: async (new_username: string, password: string) => {
+    const res = await request<AuthResponse>('/auth/username', {
       method: 'PUT',
       body: JSON.stringify({ new_username, password })
-    }),
+    });
+    setStoredToken(res.token);
+    return res;
+  },
   twofaStatus: () => request<{ enabled: boolean }>('/auth/2fa/status'),
   twofaSetup: (password: string) =>
     request<{ secret: string; otpauth_uri: string }>('/auth/2fa/setup', {

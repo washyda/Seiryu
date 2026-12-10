@@ -7,6 +7,12 @@ describe('API client authentication & 401 handling', () => {
     vi.restoreAllMocks();
   });
 
+  it('stores the replacement token after a username change', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ token: 'new-token' }));
+    await api.changeUsername('renamed', 'password');
+    expect(getStoredToken()).toBe('new-token');
+  });
+
   it('attaches Bearer token from storage and clears token on 401', async () => {
     setStoredToken('my-test-jwt');
     const onUnauth = vi.fn();

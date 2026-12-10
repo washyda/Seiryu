@@ -436,18 +436,13 @@ impl TaskRunner {
                 .await;
         }
 
-        let stdout_task = child.stdout.take().map(|out| {
-            let tx = line_tx.clone();
-            tokio::spawn(async move {
-                pump_stream(out, "stdout", tx).await;
-            })
-        });
-        let stderr_task = child.stderr.take().map(|err| {
-            let tx = line_tx.clone();
-            tokio::spawn(async move {
-                pump_stream(err, "stderr", tx).await;
-            })
-        });
+        let mut streams = tokio::task::JoinSet::new();
+        if let Some(out) = child.stdout.take() {
+            streams.spawn(pump_stream(out, "stdout", line_tx.clone()));
+        }
+        if let Some(err) = child.stderr.take() {
+            streams.spawn(pump_stream(err, "stderr", line_tx.clone()));
+        }
 
         let timeout_fut = async {
             if task.timeout_secs > 0 {
@@ -457,47 +452,44 @@ impl TaskRunner {
             }
         };
 
-        let (final_status, exit_code) = tokio::select! {
-            res = child.wait() => {
-                match res {
-                    Ok(status) => {
-                        let code = status.code().map(|c| c as i64);
-                        if status.success() {
-                            ("success", code)
-                        } else {
-                            ("failed", code)
-                        }
-                    }
-                    Err(e) => {
-                        let _ = line_tx.send(("stderr".to_string(), format!("[seiryu] wait error: {e}"))).await;
-                        ("failed", None)
-                    }
-                }
-            }
-            _ = cancel.cancelled() => {
-                let _ = line_tx.send(("system".to_string(), "[seiryu] process killed by user".to_string())).await;
-                terminate_child_process_tree(&mut child, pid).await;
-                ("killed", None)
-            }
-            _ = timeout_fut => {
-                let _ = line_tx.send((
-                    "system".to_string(),
-                    format!("[seiryu] execution timed out after {}s; terminating process tree", task.timeout_secs)
-                )).await;
-                terminate_child_process_tree(&mut child, pid).await;
-                ("timeout", None)
-            }
+        let completion = async {
+            observe_child_exit(&mut child).await?;
+            // A descendant may keep an inherited pipe open after the script exits.
+            // Keep the group leader unreaped on Unix until its pipes are drained.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while streams.join_next().await.is_some() {}
+            })
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "log pipes still open after script exit"))?;
+            child.wait().await
         };
 
-        let forced_stop = matches!(final_status, "killed" | "timeout");
-        for stream_task in [stdout_task, stderr_task].into_iter().flatten() {
-            if forced_stop {
-                let mut h = stream_task;
-                if tokio::time::timeout(Duration::from_secs(1), &mut h).await.is_err() {
-                    h.abort();
-                }
-            } else {
-                let _ = stream_task.await;
+        let (final_status, exit_code, stop_reason) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => ("killed", None, Some("process killed by user".to_string())),
+            _ = timeout_fut => (
+                "timeout", None, Some(format!("execution timed out after {}s", task.timeout_secs))
+            ),
+            result = completion => match result {
+                Ok(status) => (
+                    if status.success() { "success" } else { "failed" },
+                    status.code().map(i64::from),
+                    None,
+                ),
+                Err(e) => (
+                    if e.kind() == std::io::ErrorKind::TimedOut { "timeout" } else { "failed" },
+                    None,
+                    Some(e.to_string()),
+                ),
+            },
+        };
+        if let Some(reason) = stop_reason {
+            terminate_child_process_tree(&mut child, pid).await;
+            let _ = line_tx.send(("system".to_string(), format!("[seiryu] {reason}"))).await;
+            if tokio::time::timeout(Duration::from_secs(1), async {
+                while streams.join_next().await.is_some() {}
+            }).await.is_err() {
+                streams.shutdown().await;
             }
         }
 
@@ -625,9 +617,10 @@ impl TaskRunner {
         .await;
 
         let base_env = Self::build_bun_base_env(&pool, &config).await;
+        let scripts_dir = config.scripts_dir();
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
-            .current_dir(config.scripts_dir())
+            .current_dir(abs_script.parent().unwrap_or(&scripts_dir))
             .envs(&base_env)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -767,24 +760,52 @@ async fn pump_stream<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-/// Sends SIGTERM to the Unix process group owned exclusively by `child`, awaits early exit up to
-/// 300ms while `child` remains unreaped (preventing PID/PGID reuse), and escalates to SIGKILL on timeout.
+// SIGCHLD is a wakeup only. WNOWAIT keeps this PID/PGID reserved until the
+// lifecycle has finished draining pipes or signalling the process group.
+#[cfg(unix)]
+async fn observe_child_exit(child: &mut tokio::process::Child) -> std::io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+
+    let pid = child.id().ok_or_else(|| std::io::Error::other("missing child PID"))?;
+    let mut changes = signal(SignalKind::child())?;
+    loop {
+        if child_has_exited(pid)? {
+            return Ok(());
+        }
+        changes.recv().await;
+    }
+}
+
+#[cfg(unix)]
+fn child_has_exited(pid: u32) -> std::io::Result<bool> {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)
+        };
+        if result == 0 {
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn observe_child_exit(child: &mut tokio::process::Child) -> std::io::Result<()> {
+    child.wait().await.map(|_| ())
+}
+
 #[cfg(unix)]
 async fn terminate_child_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
     if let Some(p) = pid {
         let pgid = p as libc::pid_t;
-        unsafe {
-            libc::killpg(pgid, libc::SIGTERM);
-        }
-        if tokio::time::timeout(Duration::from_millis(300), child.wait())
-            .await
-            .is_ok()
-        {
-            return;
-        }
-        unsafe {
-            libc::killpg(pgid, libc::SIGKILL);
-        }
+        unsafe { libc::killpg(pgid, libc::SIGTERM) };
+        // The leader may already have exited while descendants still need escalation.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        unsafe { libc::killpg(pgid, libc::SIGKILL) };
     } else {
         let _ = child.start_kill();
     }

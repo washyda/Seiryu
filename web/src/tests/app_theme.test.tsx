@@ -1,6 +1,9 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { undo } from '@codemirror/commands';
+import { EditorView } from '@codemirror/view';
+import CodeEditor from '../components/CodeEditor';
 import { statusTag } from '../components/LogDrawer';
 import { ThemeProvider } from '../lib/theme';
 import LoginPage from '../pages/LoginPage';
@@ -50,6 +53,31 @@ describe('Ant Design 5 Qinglong statusTag, ThemeProvider & LoginPage', () => {
       root.unmount();
     });
     container.remove();
+  });
+
+  it('isolates undo history across scripts and ignores external loads', async () => {
+    const container = document.createElement('div');
+    const root = createRoot(container);
+    const edits: string[] = [];
+    const render = (filename: string, value: string) => act(() => {
+      root.render(
+        <ThemeProvider>
+          <CodeEditor filename={filename} value={value} onChange={(text) => edits.push(text)} />
+        </ThemeProvider>
+      );
+    });
+    const view = () => EditorView.findFromDOM(container.querySelector('.cm-editor')!)!;
+    try {
+      await render('a.sh', 'first');
+      view().dispatch({ changes: { from: 5, insert: ' edit' } });
+      await render('b.sh', 'second');
+      await render('b.sh', 'reloaded');
+      expect(undo(view())).toBe(false);
+      expect(view().state.doc.toString()).toBe('reloaded');
+      expect(edits).toEqual(['first edit']);
+    } finally {
+      await act(() => root.unmount());
+    }
   });
 
   it('does not prefill admin username on login page', async () => {
