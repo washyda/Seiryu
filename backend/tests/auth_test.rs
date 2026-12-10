@@ -242,4 +242,56 @@ async fn trusted_proxy_extracts_rightmost_untrusted_xff() {
         .await
         .unwrap();
     assert!(logs.iter().any(|l| l["status"] == "rate_limited" && l["ip"] == "203.0.113.77"));
+
+    // Multiple separate X-Forwarded-For header lines must be walked in reverse header order
+    let multi_hdr = srv
+        .client
+        .post(format!("{}/api/v1/auth/login", srv.base_url))
+        .header("x-forwarded-for", "1.1.1.1")
+        .header("x-forwarded-for", "203.0.113.99, 10.0.0.5")
+        .json(&json!({ "username": "admin", "password": "wrongpassword" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(multi_hdr.status(), 401);
+
+    let logs_after: Vec<Value> = srv
+        .client
+        .get(format!("{}/api/v1/system/login-logs", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(logs_after.iter().any(|l| l["status"] == "failed" && l["ip"] == "203.0.113.99"));
+
+    // Authenticated sensitive endpoints (e.g. password change) enforce rate limiting
+    for _ in 0..8 {
+        let r = srv
+            .client
+            .put(format!("{}/api/v1/auth/password", srv.base_url))
+            .bearer_auth(&token)
+            .json(&json!({
+                "current_password": "wrong-current-password",
+                "new_password": "newPassword456!"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400);
+    }
+    let pw_limited = srv
+        .client
+        .put(format!("{}/api/v1/auth/password", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({
+            "current_password": "password123",
+            "new_password": "newPassword456!"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pw_limited.status(), 429);
 }

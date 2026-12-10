@@ -208,19 +208,25 @@ pub async fn update_subscription(
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Subscription not found: {id}")))?;
 
-    let name = req.name.unwrap_or(existing.name);
-    let target_changed = req.url.as_ref().is_some_and(|v| v != &existing.url)
-        || req.branch.as_ref().is_some_and(|v| v != &existing.branch)
-        || req.sub_type.as_ref().is_some_and(|v| v != &existing.sub_type);
-    let url = req.url.unwrap_or(existing.url);
-    let sub_type = req.sub_type.unwrap_or(existing.sub_type);
+    let name = req.name.unwrap_or(existing.name).trim().to_string();
+    let url = req.url.unwrap_or_else(|| existing.url.clone()).trim().to_string();
+    if name.is_empty() || url.is_empty() {
+        return Err(AppError::BadRequest("订阅名称与链接不能为空".to_string()));
+    }
+    let sub_type = req.sub_type.unwrap_or_else(|| existing.sub_type.clone());
     if !matches!(sub_type.as_str(), "file" | "repo") {
         return Err(AppError::BadRequest("Invalid sub_type".to_string()));
     }
-    let branch = req.branch.unwrap_or(existing.branch);
-    let whitelist = req.whitelist.unwrap_or(existing.whitelist);
-    let blacklist = req.blacklist.unwrap_or(existing.blacklist);
-    let proxy_url = req.proxy_url.unwrap_or(existing.proxy_url);
+    let branch = req
+        .branch
+        .unwrap_or_else(|| existing.branch.clone())
+        .trim()
+        .to_string();
+    let whitelist = req.whitelist.unwrap_or(existing.whitelist).trim().to_string();
+    let blacklist = req.blacklist.unwrap_or(existing.blacklist).trim().to_string();
+    let proxy_url = req.proxy_url.unwrap_or(existing.proxy_url).trim().to_string();
+    let target_changed =
+        url != existing.url || branch != existing.branch || sub_type != existing.sub_type;
     validate_subscription_target(&sub_type, &url, &branch, &proxy_url)?;
     let cron_expr = match req.cron_expr {
         Some(Some(c)) if !c.trim().is_empty() => {
@@ -505,10 +511,11 @@ fn single_file_rel_path(sub: &Subscription) -> AppResult<String> {
         .into_iter()
         .rev()
         .collect();
+    // Use a stable ID-derived directory decoupled from mutable `sub.name` so renaming never recreates the task
     let dir_slug = if short_id.is_empty() {
-        slugify(&sub.name)
+        "sub".to_string()
     } else {
-        format!("{}_{}", slugify(&sub.name), short_id)
+        format!("sub_{short_id}")
     };
     sanitize_script_path(&format!("subs/{dir_slug}/{filename}"))
 }
@@ -534,6 +541,16 @@ async fn remove_script_if_unreferenced(pool: &SqlitePool, config: &AppConfig, re
             .await
             .unwrap_or(0);
     if still_used > 0 {
+        return;
+    }
+    let manual_task_uses: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tasks WHERE script_path = ? AND subscription_id IS NULL",
+    )
+    .bind(rel_path)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+    if manual_task_uses > 0 {
         return;
     }
     let Ok(safe_rel) = sanitize_script_path(rel_path) else {
@@ -898,10 +915,10 @@ async fn upsert_synced_script(
          VALUES (?, ?, ?, ?, ?, 1, ?, 0, ?, 'idle', ?, ?)
          ON CONFLICT(script_path) DO UPDATE SET
              runtime = excluded.runtime,
-             subscription_id = excluded.subscription_id,
-             name = CASE WHEN tasks.cron_locked = 1 THEN tasks.name ELSE COALESCE(?, tasks.name) END,
-             cron_expr = CASE WHEN tasks.cron_locked = 1 THEN tasks.cron_expr ELSE COALESCE(?, tasks.cron_expr) END,
-             timeout_secs = CASE WHEN tasks.cron_locked = 1 THEN tasks.timeout_secs ELSE COALESCE(?, tasks.timeout_secs) END,
+             subscription_id = CASE WHEN tasks.subscription_id IS NULL THEN NULL ELSE excluded.subscription_id END,
+             name = CASE WHEN tasks.subscription_id IS NULL OR tasks.cron_locked = 1 THEN tasks.name ELSE COALESCE(?, tasks.name) END,
+             cron_expr = CASE WHEN tasks.subscription_id IS NULL OR tasks.cron_locked = 1 THEN tasks.cron_expr ELSE COALESCE(?, tasks.cron_expr) END,
+             timeout_secs = CASE WHEN tasks.subscription_id IS NULL OR tasks.cron_locked = 1 THEN tasks.timeout_secs ELSE COALESCE(?, tasks.timeout_secs) END,
              updated_at = excluded.updated_at
          RETURNING id",
     )
@@ -1027,5 +1044,30 @@ mod tests {
         assert_eq!(files, vec!["owner_demo_main/safe.sh"]);
         assert!(!config.scripts_dir().join("owner_demo_main/leak.ts").exists());
         assert!(!config.scripts_dir().join("owner_demo_main/leak.json").exists());
+
+        // Pre-existing manual task (subscription_id IS NULL) must not be hijacked by repo sync
+        tokio::fs::write(repo_dir.join("manual.sh"), "#!/usr/bin/env bash\n# cron: 0 1 * * *\n# new Env('Upstream')\necho up\n")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO tasks (id, name, script_path, runtime, cron_expr, enabled, subscription_id, cron_locked, timeout_secs, precache_status, created_at, updated_at)
+             VALUES ('manual-id', 'MyManual', 'owner_demo_main/manual.sh', 'shell', '0 12 * * *', 1, NULL, 0, 300, 'idle', ?, ?)",
+        )
+        .bind(&sub.created_at)
+        .bind(&sub.updated_at)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let _ = sync_repo_worktree(&pool, &config, &sub, &repo_dir)
+            .await
+            .unwrap();
+        let row: (Option<String>, String, Option<String>) = sqlx::query_as(
+            "SELECT subscription_id, name, cron_expr FROM tasks WHERE id = 'manual-id'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (None, "MyManual".to_string(), Some("0 12 * * *".to_string())));
     }
 }

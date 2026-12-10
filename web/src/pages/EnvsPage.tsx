@@ -27,10 +27,12 @@ import {
 } from '@ant-design/icons';
 import { api, ApiError } from '../lib/api';
 import { copyText, formatTime, maskSecretValue } from '../lib/ansi';
+import { useAppTheme } from '../lib/theme';
 import type { EnvMergeRule, EnvVar } from '../lib/types';
 
 export default function EnvsPage() {
   const { message } = AntdApp.useApp();
+  const { tableSize } = useAppTheme();
   const [items, setItems] = useState<EnvVar[]>([]);
   const [rules, setRules] = useState<EnvMergeRule[]>([]);
   const [defaultDelimiter, setDefaultDelimiter] = useState('&');
@@ -229,7 +231,7 @@ export default function EnvsPage() {
           </div>
 
           <Table
-            size="small"
+            size={tableSize}
             rowKey="id"
             loading={loading}
             dataSource={filtered}

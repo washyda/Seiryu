@@ -300,6 +300,11 @@ pub async fn delete_script(
         let _ = tokio::fs::remove_dir_all(state.config.logs_dir().join(&task.id)).await;
     }
 
+    let _ = sqlx::query("DELETE FROM subscription_files WHERE rel_path = ?")
+        .bind(&rel)
+        .execute(&state.pool)
+        .await;
+
     if abs.exists() {
         tokio::fs::remove_file(&abs).await?;
     }
@@ -353,8 +358,9 @@ pub async fn rename_script(
 
     let now = Utc::now().to_rfc3339();
     let new_rt = detect_runtime(&to_rel);
+    // Detach renamed scripts from subscription management so subsequent syncs never delete user-renamed tasks
     let _ = sqlx::query(
-        "UPDATE tasks SET script_path = ?, runtime = ?, updated_at = ? WHERE script_path = ?",
+        "UPDATE tasks SET script_path = ?, runtime = ?, subscription_id = NULL, cron_locked = 1, updated_at = ? WHERE script_path = ?",
     )
     .bind(&to_rel)
     .bind(&new_rt)
@@ -362,6 +368,10 @@ pub async fn rename_script(
     .bind(&from_rel)
     .execute(&state.pool)
     .await;
+    let _ = sqlx::query("DELETE FROM subscription_files WHERE rel_path = ?")
+        .bind(&from_rel)
+        .execute(&state.pool)
+        .await;
 
     state.scheduler.reload();
     Ok(Json(serde_json::json!({ "from": from_rel, "to": to_rel })))

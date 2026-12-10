@@ -16,6 +16,7 @@ import {
   formatTime,
   triggerLabel
 } from '../lib/ansi';
+import { useAppTheme } from '../lib/theme';
 import type { SystemInfoResponse, TaskRunWithName, TaskView } from '../lib/types';
 import { statusTag } from '../components/LogDrawer';
 
@@ -31,6 +32,7 @@ export default function DashboardPage({
   onNavigate
 }: DashboardPageProps) {
   const { message } = AntdApp.useApp();
+  const { tableSize } = useAppTheme();
   const [tasks, setTasks] = useState<TaskView[]>([]);
   const [runs, setRuns] = useState<TaskRunWithName[]>([]);
   const [sysInfo, setSysInfo] = useState<SystemInfoResponse | null>(null);
@@ -170,7 +172,7 @@ export default function DashboardPage({
               }
             >
               <Table
-                size="small"
+                size={tableSize}
                 loading={loading}
                 rowKey="id"
                 pagination={false}
@@ -236,7 +238,7 @@ export default function DashboardPage({
               }
             >
               <Table
-                size="small"
+                size={tableSize}
                 loading={loading}
                 rowKey="id"
                 pagination={false}

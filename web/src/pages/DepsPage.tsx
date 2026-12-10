@@ -3,11 +3,13 @@ import { App as AntdApp, Button, Card, Space, Statistic, Table, Tabs, Tag } from
 import { ClearOutlined, ReloadOutlined, SyncOutlined } from '@ant-design/icons';
 import { api, ApiError } from '../lib/api';
 import { formatBytes } from '../lib/ansi';
+import { useAppTheme } from '../lib/theme';
 import type { SystemInfoResponse, TaskView } from '../lib/types';
 import { statusTag } from '../components/LogDrawer';
 
 export default function DepsPage() {
   const { message } = AntdApp.useApp();
+  const { tableSize } = useAppTheme();
   const [tab, setTab] = useState('js');
   const [tasks, setTasks] = useState<TaskView[]>([]);
   const [sysInfo, setSysInfo] = useState<SystemInfoResponse | null>(null);
@@ -96,7 +98,7 @@ export default function DepsPage() {
                 label: `NodeJs / Bun 预热 (${bunTasks.length})`,
                 children: (
                   <Table
-                    size="small"
+                    size={tableSize}
                     rowKey="id"
                     loading={loading}
                     dataSource={bunTasks}
@@ -156,7 +158,7 @@ export default function DepsPage() {
                       </div>
                     </Card>
                     <Table
-                      size="small"
+                      size={tableSize}
                       rowKey="name"
                       pagination={false}
                       dataSource={sysInfo.runtimes}

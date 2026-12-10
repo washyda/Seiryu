@@ -337,6 +337,7 @@ impl TaskRunner {
             let mut writer = BufWriter::new(file);
             let mut tail_lines: Vec<String> = Vec::new();
             let mut pending: Vec<LogEvent> = Vec::new();
+            let mut written_bytes: u64 = 0;
             let mut seq: u64 = 0;
             let mut last_flush = Instant::now();
             while let Some((stream, raw_line)) = line_rx.recv().await {
@@ -347,8 +348,11 @@ impl TaskRunner {
                 };
                 let ts = Utc::now().to_rfc3339();
                 seq += 1;
-                let _ = writer.write_all(line.as_bytes()).await;
-                let _ = writer.write_all(b"\n").await;
+                if writer.write_all(line.as_bytes()).await.is_ok()
+                    && writer.write_all(b"\n").await.is_ok()
+                {
+                    written_bytes = written_bytes.saturating_add(line.len() as u64 + 1);
+                }
 
                 pending.push(LogEvent::Log {
                     seq: Some(seq),
@@ -368,15 +372,11 @@ impl TaskRunner {
                 {
                     let _ = writer.flush().await;
                     last_flush = Instant::now();
-                    for evt in pending.drain(..) {
-                        log_hub.publish(&run_id_writer, evt);
-                    }
+                    log_hub.commit_and_publish(&run_id_writer, written_bytes, seq, &mut pending);
                 }
             }
             let _ = writer.flush().await;
-            for evt in pending.drain(..) {
-                log_hub.publish(&run_id_writer, evt);
-            }
+            log_hub.commit_and_publish(&run_id_writer, written_bytes, seq, &mut pending);
             tail_lines.join("\n")
         });
 

@@ -159,10 +159,9 @@ async fn qinglong_parity_subscriptions_apps_config_sh_and_login_logs() {
         .into_iter()
         .rev()
         .collect();
-    assert!(
-        synced_path.starts_with("subs/")
-            && synced_path.contains(&short_id)
-            && synced_path.ends_with("/remote_checkin.sh"),
+    assert_eq!(
+        synced_path,
+        format!("subs/sub_{short_id}/remote_checkin.sh"),
         "unexpected single-file subscription path: {synced_path}"
     );
 
@@ -316,7 +315,7 @@ async fn qinglong_parity_subscriptions_apps_config_sh_and_login_logs() {
         .unwrap();
     assert_eq!(with_totp.status(), 200);
 
-    // Disable 2FA + change username + export backup JSON
+    // Disable 2FA (must revoke previous JWT and issue a fresh token) + change username + export backup JSON
     let dis = srv
         .client
         .post(format!("{}/api/v1/auth/2fa/disable", srv.base_url))
@@ -326,11 +325,25 @@ async fn qinglong_parity_subscriptions_apps_config_sh_and_login_logs() {
         .await
         .unwrap();
     assert_eq!(dis.status(), 200);
+    let dis_body: Value = dis.json().await.unwrap();
+    let post_disable_token = dis_body["token"]
+        .as_str()
+        .expect("fresh token after 2fa disable")
+        .to_string();
+
+    let revoked_after_disable = srv
+        .client
+        .get(format!("{}/api/v1/auth/me", srv.base_url))
+        .bearer_auth(&post_2fa_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked_after_disable.status(), 401);
 
     let rename: Value = srv
         .client
         .put(format!("{}/api/v1/auth/username", srv.base_url))
-        .bearer_auth(&post_2fa_token)
+        .bearer_auth(&post_disable_token)
         .json(&json!({ "new_username": "seiryu_boss", "password": "password123" }))
         .send()
         .await
@@ -345,7 +358,7 @@ async fn qinglong_parity_subscriptions_apps_config_sh_and_login_logs() {
     let stale_after_rename = srv
         .client
         .get(format!("{}/api/v1/auth/me", srv.base_url))
-        .bearer_auth(&post_2fa_token)
+        .bearer_auth(&post_disable_token)
         .send()
         .await
         .unwrap();
@@ -785,6 +798,74 @@ async fn subscription_isolation_cron_lock_mutex_size_cap_cleanup_and_bun_env() {
         .unwrap();
     assert_eq!(task_after_sync["cron_expr"], "17 9 * * *");
     assert_eq!(task_after_sync["name"], "我的自定义名称");
+
+    // 2b. Renaming a single-file subscription keeps its script_path, task ID, and cron_locked intact
+    let renamed_sub = srv
+        .client
+        .patch(format!("{}/api/v1/subscriptions/{sub_a_id}", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({ "name": "renamed_alpha" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(renamed_sub.status(), 200);
+    let resync_renamed: Value = srv
+        .client
+        .post(format!("{}/api/v1/subscriptions/{sub_a_id}/sync", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resync_renamed["synced_scripts"][0].as_str().unwrap(), path_a);
+    let task_after_sub_rename: Value = srv
+        .client
+        .get(format!("{}/api/v1/tasks/{task_a_id}", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(task_after_sub_rename["id"], task_a_id);
+    assert_eq!(task_after_sub_rename["cron_locked"], 1);
+
+    // 2c. Renaming a subscribed script detaches it from subscription ownership so re-sync keeps it alive
+    let task_b = tasks.iter().find(|t| t["script_path"] == path_b).unwrap();
+    let task_b_id = task_b["id"].as_str().unwrap();
+    let rename_script_resp = srv
+        .client
+        .post(format!("{}/api/v1/scripts/rename", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({ "from": path_b, "to": "custom/my_kept_b.sh" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rename_script_resp.status(), 200);
+    let resync_b = srv
+        .client
+        .post(format!("{}/api/v1/subscriptions/{sub_b_id}/sync", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resync_b.status(), 200);
+    let kept_task_b: Value = srv
+        .client
+        .get(format!("{}/api/v1/tasks/{task_b_id}", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(kept_task_b["script_path"], "custom/my_kept_b.sh");
+    assert!(kept_task_b["subscription_id"].is_null());
+    assert_eq!(kept_task_b["cron_locked"], 1);
 
     // 3. Shared active_subs mutex rejects overlapping manual sync and delete with 409
     srv.state.active_subs.insert(sub_a_id.to_string(), ());

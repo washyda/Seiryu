@@ -225,18 +225,14 @@ pub async fn me(Extension(claims): Extension<Claims>) -> Json<UserPublic> {
 
 pub async fn change_password(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Extension(claims): Extension<Claims>,
     Json(req): Json<ChangePasswordRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let user: User = sqlx::query_as("SELECT * FROM users WHERE id = ?")
-        .bind(&claims.sub)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
-
-    if !AuthService::verify_password(&req.current_password, &user.password_hash) {
-        return Err(AppError::BadRequest("当前密码不正确".to_string()));
-    }
+    let client_ip = extract_client_ip(&headers, peer.ip(), &state.config.trusted_proxies);
+    let user = verify_current_user_password(&state, &claims.sub, &client_ip, &req.current_password)
+        .await?;
 
     let new_hash = AuthService::hash_password(&req.new_password)?;
     let now = Utc::now().to_rfc3339();
@@ -248,6 +244,7 @@ pub async fn change_password(
         .execute(&state.pool)
         .await?;
 
+    reset_sensitive_failures(&state, &claims.sub, &client_ip);
     // Immediately invalidate all previously issued JWTs, then return a fresh token for this session
     state.auth.bump_token_version(&state.pool).await?;
     let new_token = state.auth.issue_token(&user.id, &user.username)?;
@@ -265,6 +262,8 @@ pub async fn issue_ws_ticket(
 
 pub async fn change_username(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Extension(claims): Extension<Claims>,
     Json(req): Json<ChangeUsernameRequest>,
 ) -> AppResult<Json<AuthResponse>> {
@@ -272,15 +271,8 @@ pub async fn change_username(
     if new_username.len() < 2 || new_username.len() > 64 {
         return Err(AppError::BadRequest("用户名长度须为 2~64 位".to_string()));
     }
-    let user: User = sqlx::query_as("SELECT * FROM users WHERE id = ?")
-        .bind(&claims.sub)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
-
-    if !AuthService::verify_password(&req.password, &user.password_hash) {
-        return Err(AppError::BadRequest("当前密码不正确".to_string()));
-    }
+    let client_ip = extract_client_ip(&headers, peer.ip(), &state.config.trusted_proxies);
+    let user = verify_current_user_password(&state, &claims.sub, &client_ip, &req.password).await?;
 
     let now = Utc::now().to_rfc3339();
     sqlx::query("UPDATE users SET username = ?, updated_at = ? WHERE id = ?")
@@ -290,6 +282,7 @@ pub async fn change_username(
         .execute(&state.pool)
         .await?;
 
+    reset_sensitive_failures(&state, &claims.sub, &client_ip);
     state.auth.bump_token_version(&state.pool).await?;
     let token = state.auth.issue_token(&user.id, new_username)?;
     Ok(Json(AuthResponse {
@@ -306,17 +299,47 @@ pub async fn twofa_status(State(state): State<AppState>) -> AppResult<Json<serde
     Ok(Json(serde_json::json!({ "enabled": enabled })))
 }
 
+fn sensitive_rate_limit_keys(user_id: &str, client_ip: &str) -> (String, String) {
+    (
+        format!("sensitive_user:{user_id}"),
+        format!("sensitive_ip:{client_ip}"),
+    )
+}
+
+fn check_sensitive_rate_limit(state: &AppState, user_id: &str, client_ip: &str) -> AppResult<()> {
+    let (user_key, ip_key) = sensitive_rate_limit_keys(user_id, client_ip);
+    state
+        .auth
+        .check_rate_limit(&ip_key)
+        .and_then(|_| state.auth.check_rate_limit(&user_key))
+}
+
+fn record_sensitive_failure(state: &AppState, user_id: &str, client_ip: &str) {
+    let (user_key, ip_key) = sensitive_rate_limit_keys(user_id, client_ip);
+    state.auth.record_login_failure(&user_key);
+    state.auth.record_login_failure_with_limit(&ip_key, 20);
+}
+
+fn reset_sensitive_failures(state: &AppState, user_id: &str, client_ip: &str) {
+    let (user_key, ip_key) = sensitive_rate_limit_keys(user_id, client_ip);
+    state.auth.reset_login_failures(&user_key);
+    state.auth.reset_login_failures(&ip_key);
+}
+
 async fn verify_current_user_password(
     state: &AppState,
     user_id: &str,
+    client_ip: &str,
     password: &str,
 ) -> AppResult<User> {
+    check_sensitive_rate_limit(state, user_id, client_ip)?;
     let user: User = sqlx::query_as("SELECT * FROM users WHERE id = ?")
         .bind(user_id)
         .fetch_optional(&state.pool)
         .await?
         .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
     if !AuthService::verify_password(password, &user.password_hash) {
+        record_sensitive_failure(state, user_id, client_ip);
         return Err(AppError::BadRequest("当前密码不正确".to_string()));
     }
     Ok(user)
@@ -324,10 +347,14 @@ async fn verify_current_user_password(
 
 pub async fn twofa_setup(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Extension(claims): Extension<Claims>,
     Json(req): Json<TwoFaPasswordRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let user = verify_current_user_password(&state, &claims.sub, &req.password).await?;
+    let client_ip = extract_client_ip(&headers, peer.ip(), &state.config.trusted_proxies);
+    let user = verify_current_user_password(&state, &claims.sub, &client_ip, &req.password).await?;
+    reset_sensitive_failures(&state, &claims.sub, &client_ip);
     let secret = totp::generate_totp_secret();
     let now = Utc::now().to_rfc3339();
     sqlx::query(
@@ -348,10 +375,13 @@ pub async fn twofa_setup(
 
 pub async fn twofa_enable(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Extension(claims): Extension<Claims>,
     Json(req): Json<TwoFaVerifyRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let user = verify_current_user_password(&state, &claims.sub, &req.password).await?;
+    let client_ip = extract_client_ip(&headers, peer.ip(), &state.config.trusted_proxies);
+    let user = verify_current_user_password(&state, &claims.sub, &client_ip, &req.password).await?;
 
     let secret: String = sqlx::query_scalar::<_, String>(
         "SELECT value FROM settings WHERE key = 'totp_pending_secret'",
@@ -362,6 +392,7 @@ pub async fn twofa_enable(
 
     let now_unix = Utc::now().timestamp().max(0) as u64;
     let Some(matched_step) = totp::verify_totp_step(&secret, &req.code, now_unix, None) else {
+        record_sensitive_failure(&state, &claims.sub, &client_ip);
         return Err(AppError::BadRequest("6 位验证码校验失败，请重试".to_string()));
     };
 
@@ -388,6 +419,7 @@ pub async fn twofa_enable(
         .await?;
     tx.commit().await?;
 
+    reset_sensitive_failures(&state, &claims.sub, &client_ip);
     // Revoke previously issued sessions and return a fresh JWT for the current caller
     state.auth.bump_token_version(&state.pool).await?;
     let new_token = state.auth.issue_token(&user.id, &user.username)?;
@@ -397,10 +429,13 @@ pub async fn twofa_enable(
 
 pub async fn twofa_disable(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Extension(claims): Extension<Claims>,
     Json(req): Json<TwoFaPasswordRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    verify_current_user_password(&state, &claims.sub, &req.password).await?;
+    let client_ip = extract_client_ip(&headers, peer.ip(), &state.config.trusted_proxies);
+    let user = verify_current_user_password(&state, &claims.sub, &client_ip, &req.password).await?;
 
     sqlx::query(
         "DELETE FROM settings WHERE key IN ('totp_secret', 'totp_pending_secret', 'totp_last_step')",
@@ -408,7 +443,11 @@ pub async fn twofa_disable(
     .execute(&state.pool)
     .await?;
 
-    Ok(Json(serde_json::json!({ "enabled": false })))
+    reset_sensitive_failures(&state, &claims.sub, &client_ip);
+    state.auth.bump_token_version(&state.pool).await?;
+    let new_token = state.auth.issue_token(&user.id, &user.username)?;
+
+    Ok(Json(serde_json::json!({ "enabled": false, "token": new_token })))
 }
 
 async fn get_enabled_totp_secret(state: &AppState) -> AppResult<Option<String>> {
@@ -425,11 +464,14 @@ fn extract_client_ip(headers: &HeaderMap, raw_peer: IpAddr, trusted_proxies: &[I
         return peer.to_string();
     }
 
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        let mut last_trusted: Option<IpAddr> = None;
+    let mut last_trusted: Option<IpAddr> = None;
+    'xff: for header_val in headers.get_all("x-forwarded-for").iter().rev() {
+        let Ok(xff) = header_val.to_str() else {
+            break 'xff;
+        };
         for part in xff.rsplit(',') {
             let Ok(parsed) = part.trim().parse::<IpAddr>() else {
-                break;
+                break 'xff;
             };
             let candidate = canonicalize_ip(parsed);
             if !is_trusted_proxy(candidate, trusted_proxies) {
@@ -437,9 +479,9 @@ fn extract_client_ip(headers: &HeaderMap, raw_peer: IpAddr, trusted_proxies: &[I
             }
             last_trusted = Some(candidate);
         }
-        if let Some(trusted_ip) = last_trusted {
-            return trusted_ip.to_string();
-        }
+    }
+    if let Some(trusted_ip) = last_trusted {
+        return trusted_ip.to_string();
     }
 
     if let Some(real_ip) = headers

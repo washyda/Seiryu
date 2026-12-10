@@ -145,11 +145,16 @@ export const api = {
     }
     return res;
   },
-  twofaDisable: (password: string) =>
-    request<{ enabled: boolean }>('/auth/2fa/disable', {
+  twofaDisable: async (password: string) => {
+    const res = await request<{ enabled: boolean; token?: string }>('/auth/2fa/disable', {
       method: 'POST',
       body: JSON.stringify({ password })
-    }),
+    });
+    if (res.token) {
+      setStoredToken(res.token);
+    }
+    return res;
+  },
 
   // Scripts
   listScripts: () => request<ScriptEntry[]>('/scripts'),
@@ -193,6 +198,7 @@ export const api = {
       enabled?: boolean;
       pinned?: boolean;
       labels?: string;
+      cron_locked?: boolean;
       timeout_secs?: number;
       runtime?: string;
     }

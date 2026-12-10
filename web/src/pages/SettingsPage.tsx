@@ -156,7 +156,7 @@ location / {
 
 export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps) {
   const { message } = AntdApp.useApp();
-  const { mode, setMode, density, setDensity } = useAppTheme();
+  const { mode, setMode, density, tableSize, setDensity } = useAppTheme();
 
   const [sysInfo, setSysInfo] = useState<SystemInfoResponse | null>(null);
   const [channels, setChannels] = useState<NotificationChannelView[]>([]);
@@ -515,9 +515,9 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                               onClick={async () => {
                                 try {
                                   await api.twofaDisable(twofaDisablePw);
-                                  setTwofaEnabled(false);
-                                  setTwofaDisablePw('');
-                                  message.success('已关闭两步验证');
+                                    setTwofaEnabled(false);
+                                    setTwofaDisablePw('');
+                                    message.success('已关闭两步验证，其他旧会话已失效');
                                 } catch (err) {
                                   message.error(err instanceof ApiError ? err.message : '操作失败');
                                 }
@@ -549,11 +549,6 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                                 </Button>
                               </Space.Compact>
                             </div>
-                            <Input.Password
-                              placeholder="当前登录密码"
-                              value={twofaSetupPw}
-                              onChange={(e) => setTwofaSetupPw(e.target.value)}
-                            />
                             <Space.Compact style={{ width: '100%' }}>
                               <Input
                                 maxLength={6}
@@ -566,7 +561,9 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                                 type="primary"
                                 onClick={async () => {
                                   if (!twofaSetupPw) {
-                                    message.warning('请输入当前登录密码');
+                                    setTwofaSetup(null);
+                                    setTwofaCode('');
+                                    message.warning('请重新输入当前登录密码');
                                     return;
                                   }
                                   try {
@@ -588,6 +585,7 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                               size="small"
                               onClick={() => {
                                 setTwofaSetup(null);
+                                setTwofaSetupPw('');
                                 setTwofaCode('');
                               }}
                             >
@@ -672,7 +670,7 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                     )}
 
                     <Table
-                      size="small"
+                      size={tableSize}
                       rowKey="id"
                       pagination={false}
                       dataSource={apps}
@@ -1002,7 +1000,7 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                       </Popconfirm>
                     </div>
                     <Table
-                      size="small"
+                      size={tableSize}
                       rowKey="id"
                       dataSource={loginLogs}
                       pagination={{ pageSize: 20, showTotal: (t) => `共 ${t} 条` }}

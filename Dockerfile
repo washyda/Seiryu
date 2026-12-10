@@ -34,19 +34,21 @@ RUN apt-get update \
 
 COPY --from=rust-builder /tmp/seiryu /usr/local/bin/seiryu
 COPY --from=bun-bin /usr/local/bin/bun /usr/local/bin/bun
+COPY deploy/entrypoint.sh /usr/local/bin/seiryu-entrypoint.sh
 
 WORKDIR /app
-RUN mkdir -p /app/data /cache/bun \
+RUN chmod 0755 /usr/local/bin/seiryu-entrypoint.sh \
+    && mkdir -p /app/data /cache/bun \
     && chown -R seiryu:seiryu /app /cache/bun
 
-ENV SEIRYU_HOST=0.0.0.0 \
+ENV HOME=/app \
+    SEIRYU_HOST=0.0.0.0 \
     SEIRYU_PORT=5700 \
     SEIRYU_DATA_DIR=/app/data \
     BUN_INSTALL_CACHE_DIR=/cache/bun \
     TZ=Asia/Shanghai
 
-USER seiryu:seiryu
 VOLUME ["/app/data", "/cache/bun"]
 EXPOSE 5700
 
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/seiryu"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/seiryu-entrypoint.sh"]

@@ -25,6 +25,8 @@ podman-compose up -d
 
 Open `http://localhost:5700` to initialize your admin account.
 
+> **Container runtime note**: The image starts under `tini` (PID 1 zombie reaping). When started with container UID `0`, `/usr/local/bin/seiryu-entrypoint.sh` automatically updates non-matching ownership on `SEIRYU_DATA_DIR` and `BUN_INSTALL_CACHE_DIR` (without following symlinks) and drops privileges to `seiryu` (`10001:10001`) via `setpriv`. If you pass an explicit `--user` (or rootless Podman `--userns=keep-id`), `seiryu` launches directly as that UID/GID — ensure the mounted directories are writable by it.
+
 ### Environment Variables
 
 | Variable | Default | Description |
@@ -35,6 +37,7 @@ Open `http://localhost:5700` to initialize your admin account.
 | `BUN_INSTALL_CACHE_DIR` | `~/.bun/install/cache` | Persistent Bun dependency cache directory |
 | `SEIRYU_JWT_SECRET` | Auto-generated in SQLite | Optional fixed HS256 JWT signing secret |
 | `SEIRYU_CORS_ORIGINS` | *(empty — same-origin only)* | Optional comma-separated CORS origin allowlist |
+| `SEIRYU_TRUSTED_PROXIES` | *(empty — ignore forwarded headers)* | Comma-separated trusted proxy IPs/CIDRs (e.g. `127.0.0.1/8,::1`); required behind Nginx/reverse proxies to resolve real client IPs from `X-Forwarded-For` / `X-Real-IP` |
 | `SEIRYU_WORKER_THREADS` | `2` | Tokio async worker thread count |
 
 For external host Nginx fronting (HTTPS & WebSocket upgrade), see [`deploy/nginx.example.conf`](./deploy/nginx.example.conf).

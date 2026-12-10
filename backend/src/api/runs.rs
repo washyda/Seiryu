@@ -159,20 +159,17 @@ pub async fn ws_run_logs(
 async fn handle_ws_stream(socket: WebSocket, state: AppState, run: TaskRun) {
     let (mut sender, mut receiver) = socket.split();
 
-    // Subscribe BEFORE reading existing log file so no lines are lost in the gap
-    let mut rx = state.log_hub.subscribe(&run.id);
+    // Atomically snapshot (flushed_bytes, flushed_seq) with broadcast subscription for O(1) tail seek
+    let mut sub = state.log_hub.subscribe_with_snapshot(&run.id);
+    let (max_offset, mut replayed_through_seq) = match sub {
+        Some((_, bytes, seq)) => (Some(bytes), seq),
+        None => (None, 0),
+    };
 
     let abs_log = state.config.data_dir.join(&run.log_path);
-    let mut replayed_through_seq: u64 = 0;
-    if let Ok((tail_lines, truncated, total_complete_lines)) = read_log_tail(
-        &abs_log,
-        WS_REPLAY_MAX_BYTES,
-        WS_REPLAY_MAX_LINES,
-        rx.is_some(),
-    )
-    .await
+    if let Ok((tail_lines, truncated)) =
+        read_log_tail(&abs_log, max_offset, WS_REPLAY_MAX_BYTES, WS_REPLAY_MAX_LINES).await
     {
-        replayed_through_seq = total_complete_lines;
         if truncated {
             let notice = LogEvent::Log {
                 seq: None,
@@ -186,9 +183,10 @@ async fn handle_ws_stream(socket: WebSocket, state: AppState, run: TaskRun) {
                 }
             }
         }
-        let first_seq = total_complete_lines.saturating_sub(tail_lines.len() as u64) + 1;
+        let first_seq = replayed_through_seq.saturating_sub(tail_lines.len() as u64) + 1;
+        let has_live_seq = sub.is_some();
         for (idx, line) in tail_lines.into_iter().enumerate() {
-            let seq = if idx < total_complete_lines as usize {
+            let seq = if has_live_seq {
                 Some(first_seq + idx as u64)
             } else {
                 None
@@ -207,7 +205,7 @@ async fn handle_ws_stream(socket: WebSocket, state: AppState, run: TaskRun) {
         }
     }
 
-    let Some(mut broadcast_rx) = rx.take() else {
+    let Some((mut broadcast_rx, _, _)) = sub.take() else {
         // Run is already completed; emit final status frame from DB and close
         if let Ok(Some(latest)) =
             sqlx::query_as::<_, TaskRun>("SELECT * FROM task_runs WHERE id = ?")
@@ -303,37 +301,15 @@ async fn handle_ws_stream(socket: WebSocket, state: AppState, run: TaskRun) {
 
 async fn read_log_tail(
     path: &std::path::Path,
+    max_offset: Option<u64>,
     max_bytes: u64,
     max_lines: usize,
-    complete_lines_only: bool,
-) -> std::io::Result<(Vec<String>, bool, u64)> {
+) -> std::io::Result<(Vec<String>, bool)> {
     let mut file = tokio::fs::File::open(path).await?;
-    let mut scan_buf = [0u8; LOG_STREAM_CHUNK_BYTES];
-    let mut total_bytes: u64 = 0;
-    let mut complete_lines: u64 = 0;
-    let mut last_nl_end: u64 = 0;
-
-    loop {
-        let n = file.read(&mut scan_buf).await?;
-        if n == 0 {
-            break;
-        }
-        for (i, &b) in scan_buf[..n].iter().enumerate() {
-            if b == b'\n' {
-                complete_lines += 1;
-                last_nl_end = total_bytes + i as u64 + 1;
-            }
-        }
-        total_bytes += n as u64;
-    }
-
-    let effective_len = if complete_lines_only {
-        last_nl_end
-    } else {
-        total_bytes
-    };
+    let file_len = file.metadata().await?.len();
+    let effective_len = max_offset.map(|n| n.min(file_len)).unwrap_or(file_len);
     if effective_len == 0 {
-        return Ok((Vec::new(), false, complete_lines));
+        return Ok((Vec::new(), false));
     }
 
     let start = effective_len.saturating_sub(max_bytes);
@@ -370,7 +346,7 @@ async fn read_log_tail(
         lines.drain(..drop_n);
         truncated = true;
     }
-    Ok((lines, truncated, complete_lines))
+    Ok((lines, truncated))
 }
 
 #[cfg(test)]
@@ -378,25 +354,22 @@ mod tests {
     use super::read_log_tail;
 
     #[tokio::test]
-    async fn read_log_tail_bounds_bytes_and_lines() {
+    async fn read_log_tail_bounds_bytes_lines_and_snapshot_offset() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("big.log");
         let content: String = (1..=200).map(|i| format!("line-{i:04}\n")).collect();
         tokio::fs::write(&path, content.as_bytes()).await.unwrap();
 
-        let (lines, truncated, total) = read_log_tail(&path, 128, 5, true).await.unwrap();
+        let (lines, truncated) = read_log_tail(&path, None, 128, 5).await.unwrap();
         assert!(truncated);
-        assert_eq!(total, 200);
         assert_eq!(lines, vec!["line-0196", "line-0197", "line-0198", "line-0199", "line-0200"]);
 
-        let (all, trunc_small, total_small) = read_log_tail(&path, 65_536, 500, true).await.unwrap();
+        let (all, trunc_small) = read_log_tail(&path, None, 65_536, 500).await.unwrap();
         assert!(!trunc_small);
-        assert_eq!(total_small, 200);
         assert_eq!(all.len(), 200);
 
         tokio::fs::write(&path, b"first\n\npartial").await.unwrap();
-        let (live_lines, _, live_total) = read_log_tail(&path, 65_536, 500, true).await.unwrap();
-        assert_eq!(live_total, 2);
-        assert_eq!(live_lines, vec!["first", ""]);
+        let (snap_lines, _) = read_log_tail(&path, Some(7), 65_536, 500).await.unwrap();
+        assert_eq!(snap_lines, vec!["first", ""]);
     }
 }

@@ -13,6 +13,7 @@ interface ThemeContextValue {
   isDark: boolean;
   setMode: (mode: ThemeMode) => void;
   density: ListDensity;
+  tableSize: 'small' | 'middle';
   setDensity: (density: ListDensity) => void;
 }
 
@@ -21,6 +22,7 @@ const ThemeContext = createContext<ThemeContextValue>({
   isDark: false,
   setMode: () => {},
   density: 'comfortable',
+  tableSize: 'middle',
   setDensity: () => {}
 });
 
@@ -93,16 +95,16 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const tableSize: 'small' | 'middle' = density === 'compact' ? 'small' : 'middle';
   const value = useMemo(
-    () => ({ mode, isDark, setMode, density, setDensity }),
-    [mode, isDark, density]
+    () => ({ mode, isDark, setMode, density, tableSize, setDensity }),
+    [mode, isDark, density, tableSize]
   );
 
   return (
     <ThemeContext.Provider value={value}>
       <ConfigProvider
         locale={zhCN}
-        componentSize={density === 'compact' ? 'small' : 'middle'}
         theme={{
           algorithm: isDark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
           token: {

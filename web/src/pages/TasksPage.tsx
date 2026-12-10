@@ -10,6 +10,7 @@ import {
   Modal,
   Popconfirm,
   Space,
+  Switch,
   Table,
   Tabs,
   Tag,
@@ -20,6 +21,7 @@ import {
   DeleteOutlined,
   EditOutlined,
   FileTextOutlined,
+  LockOutlined,
   MoreOutlined,
   PlayCircleOutlined,
   PlusOutlined,
@@ -30,6 +32,7 @@ import {
 } from '@ant-design/icons';
 import { api, ApiError } from '../lib/api';
 import { formatDuration, formatRelativeTime, formatTime } from '../lib/ansi';
+import { useAppTheme } from '../lib/theme';
 import type { TaskView } from '../lib/types';
 import { statusTag } from '../components/LogDrawer';
 
@@ -45,6 +48,7 @@ const RUNTIME_COLOR: Record<string, string> = {
 
 export default function TasksPage({ onOpenLog, onOpenScript }: TasksPageProps) {
   const { message } = AntdApp.useApp();
+  const { tableSize } = useAppTheme();
   const [tasks, setTasks] = useState<TaskView[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -126,7 +130,8 @@ export default function TasksPage({ onOpenLog, onOpenScript }: TasksPageProps) {
       script_path: t.script_path,
       cron_expr: t.cron_expr || '',
       labels: t.labels,
-      timeout_secs: t.timeout_secs
+      timeout_secs: t.timeout_secs,
+      cron_locked: t.cron_locked !== 0
     });
     setModalOpen(true);
   };
@@ -139,11 +144,14 @@ export default function TasksPage({ onOpenLog, onOpenScript }: TasksPageProps) {
           ? Number(vals.timeout_secs)
           : undefined;
       if (editing) {
+        const nextLocked = Boolean(vals.cron_locked);
+        const wasLocked = editing.cron_locked !== 0;
         await api.updateTask(editing.id, {
           name: vals.name.trim(),
           cron_expr: vals.cron_expr?.trim() || null,
           labels: vals.labels?.trim() || '',
-          timeout_secs: parsedTimeout
+          timeout_secs: parsedTimeout,
+          ...(nextLocked !== wasLocked ? { cron_locked: nextLocked } : {})
         });
         message.success('任务已更新');
       } else {
@@ -228,7 +236,7 @@ export default function TasksPage({ onOpenLog, onOpenScript }: TasksPageProps) {
           </div>
 
           <Table
-            size="small"
+            size={tableSize}
             rowKey="id"
             loading={loading}
             dataSource={filtered}
@@ -296,8 +304,17 @@ export default function TasksPage({ onOpenLog, onOpenScript }: TasksPageProps) {
               {
                 title: '定时规则',
                 dataIndex: 'cron_expr',
-                width: 135,
-                render: (v: string | null) => <span className="ql-mono">{v || '—'}</span>
+                width: 145,
+                render: (v: string | null, t: TaskView) => (
+                  <Space size={4}>
+                    <span className="ql-mono">{v || '—'}</span>
+                    {t.cron_locked !== 0 && (
+                      <Tooltip title="已锁定调度配置，订阅同步或保存脚本时不会覆盖名称、Cron 与超时">
+                        <LockOutlined style={{ fontSize: 12, opacity: 0.6 }} />
+                      </Tooltip>
+                    )}
+                  </Space>
+                )
               },
               {
                 title: '最后运行时间',
@@ -479,6 +496,16 @@ export default function TasksPage({ onOpenLog, onOpenScript }: TasksPageProps) {
           <Form.Item name="timeout_secs" label="超时强杀（秒，0 表示不限，留空使用系统默认）">
             <InputNumber min={0} placeholder="留空使用系统默认超时" style={{ width: '100%' }} />
           </Form.Item>
+          {editing && (
+            <Form.Item
+              name="cron_locked"
+              label="锁定名称 / Cron / 超时"
+              valuePropName="checked"
+              extra="开启后订阅同步或编辑脚本不会覆盖这三项；关闭后下次同步将重新跟随脚本头配置。"
+            >
+              <Switch />
+            </Form.Item>
+          )}
         </Form>
       </Modal>
     </div>

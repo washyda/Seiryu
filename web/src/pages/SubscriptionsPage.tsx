@@ -24,11 +24,13 @@ import {
 } from '@ant-design/icons';
 import { api, ApiError } from '../lib/api';
 import { formatTime } from '../lib/ansi';
+import { useAppTheme } from '../lib/theme';
 import type { Subscription } from '../lib/types';
 import { statusTag } from '../components/LogDrawer';
 
 export default function SubscriptionsPage() {
   const { message } = AntdApp.useApp();
+  const { tableSize } = useAppTheme();
   const [subs, setSubs] = useState<Subscription[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -164,7 +166,7 @@ export default function SubscriptionsPage() {
       <div className="ql-page-body">
         <Card styles={{ body: { padding: 16 } }}>
           <Table
-            size="small"
+            size={tableSize}
             rowKey="id"
             loading={loading}
             dataSource={filtered}
