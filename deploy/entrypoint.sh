@@ -2,7 +2,7 @@
 set -eu
 
 DATA_DIR="${SEIRYU_DATA_DIR:-/app/data}"
-CACHE_DIR="${BUN_INSTALL_CACHE_DIR:-/cache/bun}"
+CACHE_DIR="${BUN_INSTALL_CACHE_DIR:-${SEIRYU_BUN_CACHE_DIR:-/cache/bun}}"
 
 if [ "$(id -u)" -eq 0 ]; then
     mkdir -p "$DATA_DIR" "$CACHE_DIR"

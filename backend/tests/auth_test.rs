@@ -295,3 +295,66 @@ async fn trusted_proxy_extracts_rightmost_untrusted_xff() {
         .unwrap();
     assert_eq!(pw_limited.status(), 429);
 }
+
+#[tokio::test]
+async fn totp_guessing_with_valid_password_is_rate_limited_across_ips() {
+    let srv = TestServer::start_with_trusted_proxies("127.0.0.1/8").await;
+    let token = srv.setup_admin().await;
+
+    let setup_2fa: Value = srv
+        .client
+        .post(format!("{}/api/v1/auth/2fa/setup", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({ "password": "password123" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret = setup_2fa["secret"].as_str().unwrap();
+    let now_secs = chrono::Utc::now().timestamp() as u64;
+    let code = seiryu::core::totp::current_totp_code(secret, now_secs).unwrap();
+    let enable = srv
+        .client
+        .post(format!("{}/api/v1/auth/2fa/enable", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({ "code": code, "password": "password123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(enable.status(), 200);
+
+    // Rotating source IP on every attempt still hits the account-wide TOTP cap after 10 failures
+    for i in 1..=10 {
+        let wrong_code = if code == "000000" { "999999" } else { "000000" };
+        let resp = srv
+            .client
+            .post(format!("{}/api/v1/auth/login", srv.base_url))
+            .header("x-forwarded-for", format!("198.51.100.{i}"))
+            .json(&json!({
+                "username": "admin",
+                "password": "password123",
+                "totp_code": wrong_code
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+    }
+
+    let next_code = seiryu::core::totp::current_totp_code(secret, now_secs + 30).unwrap();
+    let blocked = srv
+        .client
+        .post(format!("{}/api/v1/auth/login", srv.base_url))
+        .header("x-forwarded-for", "198.51.100.200")
+        .json(&json!({
+            "username": "admin",
+            "password": "password123",
+            "totp_code": next_code
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), 429);
+}

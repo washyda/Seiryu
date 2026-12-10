@@ -685,7 +685,10 @@ async fn sync_single_file(
     let content = String::from_utf8(buf)
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     let rel_path = single_file_rel_path(sub)?;
-    upsert_synced_script(pool, config, &sub.id, &rel_path, &content).await?;
+    if !upsert_synced_script(pool, config, &sub.id, &rel_path, &content).await? {
+        let log = format!("跳过单文件脚本 {rel_path}：该路径已被手动任务占用");
+        return Ok((Vec::new(), Vec::new(), log));
+    }
 
     let log = format!("成功拉取单文件脚本 -> {rel_path} ({} 字节)", content.len());
     Ok((vec![rel_path.clone()], vec![rel_path], log))
@@ -796,6 +799,7 @@ pub(crate) async fn sync_repo_worktree(
     let alias = repo_alias(&sub.url, &sub.branch, &sub.name);
     let mut synced_tasks = Vec::new();
     let mut all_files = Vec::new();
+    let mut skipped_conflicts = Vec::new();
     let mut stack = vec![repo_dir.to_path_buf()];
 
     while let Some(dir) = stack.pop() {
@@ -863,10 +867,15 @@ pub(crate) async fn sync_repo_worktree(
 
             if matches_whitelist {
                 if let Ok(content) = tokio::fs::read_to_string(&p).await {
-                    upsert_synced_script(pool, config, &sub.id, &target_rel, &content).await?;
-                    synced_tasks.push(target_rel.clone());
-                    all_files.push(target_rel);
+                    if upsert_synced_script(pool, config, &sub.id, &target_rel, &content).await? {
+                        synced_tasks.push(target_rel.clone());
+                        all_files.push(target_rel);
+                    } else {
+                        skipped_conflicts.push(target_rel);
+                    }
                 }
+            } else if is_owned_by_manual_task(pool, &target_rel).await? {
+                skipped_conflicts.push(target_rel);
             } else if let Ok(bytes) = tokio::fs::read(&p).await {
                 // Copy supporting modules / config files (e.g. src/core/*.ts, package.json)
                 // without creating scheduled tasks for them.
@@ -877,12 +886,29 @@ pub(crate) async fn sync_repo_worktree(
         }
     }
 
-    let log = format!(
+    let mut log = format!(
         "Git 仓库同步完成（目录 {alias}/）：同步 {} 个文件，更新 {} 个定时任务",
         all_files.len(),
         synced_tasks.len()
     );
+    if !skipped_conflicts.is_empty() {
+        log.push_str(&format!(
+            "；跳过 {} 个与手动任务冲突的路径：{}",
+            skipped_conflicts.len(),
+            skipped_conflicts.join(", ")
+        ));
+    }
     Ok((synced_tasks, all_files, log))
+}
+
+async fn is_owned_by_manual_task(pool: &SqlitePool, rel_path: &str) -> AppResult<bool> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM tasks WHERE script_path = ? AND subscription_id IS NULL",
+    )
+    .bind(rel_path)
+    .fetch_one(pool)
+    .await?;
+    Ok(count > 0)
 }
 
 async fn upsert_synced_script(
@@ -891,7 +917,12 @@ async fn upsert_synced_script(
     subscription_id: &str,
     rel_path: &str,
     content: &str,
-) -> AppResult<()> {
+) -> AppResult<bool> {
+    if is_owned_by_manual_task(pool, rel_path).await? {
+        tracing::warn!(path = rel_path, "Skipping subscription write because path belongs to a manual task");
+        return Ok(false);
+    }
+
     let abs = config.scripts_dir().join(rel_path);
     write_regular_file(&abs, content.as_bytes()).await?;
 
@@ -944,7 +975,7 @@ async fn upsert_synced_script(
         let _ = TaskRunner::precache_task(pool_clone, cfg, task_id, sp, runtime).await;
     });
 
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1045,7 +1076,11 @@ mod tests {
         assert!(!config.scripts_dir().join("owner_demo_main/leak.ts").exists());
         assert!(!config.scripts_dir().join("owner_demo_main/leak.json").exists());
 
-        // Pre-existing manual task (subscription_id IS NULL) must not be hijacked by repo sync
+        // Pre-existing manual task (subscription_id IS NULL) must not be hijacked or overwritten on disk
+        let manual_disk_path = config.scripts_dir().join("owner_demo_main/manual.sh");
+        tokio::fs::write(&manual_disk_path, "#!/usr/bin/env bash\necho keep_manual\n")
+            .await
+            .unwrap();
         tokio::fs::write(repo_dir.join("manual.sh"), "#!/usr/bin/env bash\n# cron: 0 1 * * *\n# new Env('Upstream')\necho up\n")
             .await
             .unwrap();
@@ -1059,7 +1094,7 @@ mod tests {
         .await
         .unwrap();
 
-        let _ = sync_repo_worktree(&pool, &config, &sub, &repo_dir)
+        let (_, _, sync_log) = sync_repo_worktree(&pool, &config, &sub, &repo_dir)
             .await
             .unwrap();
         let row: (Option<String>, String, Option<String>) = sqlx::query_as(
@@ -1069,5 +1104,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(row, (None, "MyManual".to_string(), Some("0 12 * * *".to_string())));
+        let disk_after = tokio::fs::read_to_string(&manual_disk_path).await.unwrap();
+        assert!(disk_after.contains("keep_manual"), "manual script overwritten: {disk_after}");
+        assert!(sync_log.contains("owner_demo_main/manual.sh"), "expected conflict log, got: {sync_log}");
     }
 }

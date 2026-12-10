@@ -24,7 +24,6 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks: {
-          antd: ['antd', '@ant-design/icons'],
           codemirror: [
             '@codemirror/view',
             '@codemirror/state',

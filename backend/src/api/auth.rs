@@ -169,10 +169,16 @@ pub async fn login(
     }
 
     // Check 2FA (TOTP) if enabled, atomically advancing `totp_last_step` to block code replay
+    // and applying an account-wide bucket once the password matches to deter distributed guessing.
     if let Some(secret) = get_enabled_totp_secret(&state).await? {
+        let totp_user_key = format!("totp_user:{}", user.id);
         let Some(code) = req.totp_code.as_deref().filter(|s| !s.is_empty()) else {
             return Err(AppError::Unauthorized("TOTP_REQUIRED".to_string()));
         };
+        if let Err(e) = state.auth.check_rate_limit(&totp_user_key) {
+            record_login_log(&state, &user.username, &client_ip, &headers, "rate_limited").await;
+            return Err(e);
+        }
         let now_unix = Utc::now().timestamp().max(0) as u64;
         let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
         let last_step: Option<u64> = sqlx::query_scalar::<_, String>(
@@ -186,6 +192,7 @@ pub async fn login(
             drop(tx);
             state.auth.record_login_failure(&client_key);
             state.auth.record_login_failure_with_limit(&ip_key, 20);
+            state.auth.record_login_failure_with_limit(&totp_user_key, 10);
             record_login_log(&state, &user.username, &client_ip, &headers, "failed").await;
             return Err(AppError::Unauthorized("两步验证码错误或已过期".to_string()));
         };
@@ -200,6 +207,7 @@ pub async fn login(
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        state.auth.reset_login_failures(&totp_user_key);
     }
 
     state.auth.reset_login_failures(&client_key);
