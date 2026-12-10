@@ -1,0 +1,243 @@
+use std::path::{Component, Path};
+use std::str::FromStr;
+use std::sync::OnceLock;
+
+use chrono::{DateTime, Local};
+use cron::Schedule;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{AppError, AppResult};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScriptMetadata {
+    pub name: Option<String>,
+    pub cron: Option<String>,
+    pub timeout_secs: Option<i64>,
+}
+
+/// Scans the first 60 lines of a script for Qinglong & standard comment headers:
+/// - `cron: 0 8 * * *` / `cron "0 8 * * *"` / `cron '0 8 * * *'` / `cron 0 8 * * *`
+/// - `new Env('任务名称')` / `new Env("任务名称")`
+/// - `# @cron ...` / `// @cron ...`
+/// - `# @name ...` / `// @name ...`
+/// - `# @timeout 120` / `// @timeout 120`
+pub fn parse_script_metadata(content: &str) -> ScriptMetadata {
+    static AT_NAME_RE: OnceLock<Regex> = OnceLock::new();
+    static AT_CRON_RE: OnceLock<Regex> = OnceLock::new();
+    static AT_TIMEOUT_RE: OnceLock<Regex> = OnceLock::new();
+    static QL_ENV_RE: OnceLock<Regex> = OnceLock::new();
+    static QL_CRON_QUOTED_RE: OnceLock<Regex> = OnceLock::new();
+    static QL_CRON_BARE_RE: OnceLock<Regex> = OnceLock::new();
+
+    let at_name = AT_NAME_RE
+        .get_or_init(|| Regex::new(r"(?i)(?:^|\s)(?:#|//|\*)\s*@name\s*:?\s*(.+)$").unwrap());
+    let at_cron = AT_CRON_RE
+        .get_or_init(|| Regex::new(r"(?i)(?:^|\s)(?:#|//|\*)\s*@cron\s*:?\s*(.+)$").unwrap());
+    let at_timeout = AT_TIMEOUT_RE
+        .get_or_init(|| Regex::new(r"(?i)(?:^|\s)(?:#|//|\*)\s*@timeout\s*:?\s*(\d+)").unwrap());
+    let ql_env =
+        QL_ENV_RE.get_or_init(|| Regex::new(r#"new\s+Env\s*\(\s*['"]([^'"]+)['"]\s*\)"#).unwrap());
+    let ql_cron_quoted = QL_CRON_QUOTED_RE
+        .get_or_init(|| Regex::new(r#"(?i)\bcron\s*:?\s*['"]([^'"]+)['"]"#).unwrap());
+    let ql_cron_bare = QL_CRON_BARE_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|\s)(?:#|//|\*|\s)*\bcron\s*:\s*([^\r\n;]+)$").unwrap()
+    });
+
+    let mut meta = ScriptMetadata::default();
+
+    for line in content.lines().take(60) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if meta.name.is_none() {
+            if let Some(cap) = at_name.captures(trimmed) {
+                let val = cap[1].trim().trim_matches('"').trim_matches('\'');
+                if !val.is_empty() {
+                    meta.name = Some(val.to_string());
+                }
+            } else if let Some(cap) = ql_env.captures(trimmed) {
+                let val = cap[1].trim();
+                if !val.is_empty() {
+                    meta.name = Some(val.to_string());
+                }
+            }
+        }
+
+        if meta.cron.is_none() {
+            let candidate = at_cron
+                .captures(trimmed)
+                .map(|c| c[1].trim().to_string())
+                .or_else(|| ql_cron_quoted.captures(trimmed).map(|c| c[1].trim().to_string()))
+                .or_else(|| ql_cron_bare.captures(trimmed).map(|c| c[1].trim().to_string()));
+
+            if let Some(raw_cron) = candidate {
+                let cleaned = extract_cron_fields(&raw_cron);
+                if normalize_cron_expr(&cleaned).is_ok() {
+                    meta.cron = Some(cleaned);
+                }
+            }
+        }
+
+        if meta.timeout_secs.is_none() {
+            if let Some(cap) = at_timeout.captures(trimmed) {
+                if let Ok(secs) = cap[1].parse::<i64>() {
+                    meta.timeout_secs = Some(secs);
+                }
+            }
+        }
+    }
+
+    meta
+}
+
+/// Cleans trailing comments or extra tokens after a 5 or 6 field cron expression
+/// (e.g. `0 8 * * * jd_sign.py` -> `0 8 * * *`).
+fn extract_cron_fields(raw: &str) -> String {
+    let stripped = raw.trim().trim_matches('"').trim_matches('\'');
+    let parts: Vec<&str> = stripped.split_whitespace().collect();
+    if parts.len() >= 6 {
+        let six = parts[..6].join(" ");
+        if normalize_cron_expr(&six).is_ok() {
+            return six;
+        }
+    }
+    if parts.len() >= 5 {
+        let five = parts[..5].join(" ");
+        if normalize_cron_expr(&five).is_ok() {
+            return five;
+        }
+    }
+    stripped.to_string()
+}
+
+/// Normalizes 5-field standard cron (`min hour dom month dow`) into 6-field (`0 min hour dom month dow`)
+/// expected by the `cron` crate, while accepting 6-field (second-level) and 7-field expressions directly.
+pub fn normalize_cron_expr(expr: &str) -> AppResult<String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::BadRequest("Cron expression is empty".to_string()));
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let normalized = match parts.len() {
+        5 => format!("0 {trimmed}"),
+        6 | 7 => trimmed.to_string(),
+        n => {
+            return Err(AppError::BadRequest(format!(
+                "Invalid cron expression '{trimmed}': expected 5 or 6 fields, got {n}"
+            )));
+        }
+    };
+
+    Schedule::from_str(&normalized)
+        .map_err(|e| AppError::BadRequest(format!("Invalid cron expression '{trimmed}': {e}")))?;
+
+    Ok(normalized)
+}
+
+pub fn parse_schedule(expr: &str) -> AppResult<Schedule> {
+    let normalized = normalize_cron_expr(expr)?;
+    Schedule::from_str(&normalized)
+        .map_err(|e| AppError::BadRequest(format!("Invalid cron expression '{expr}': {e}")))
+}
+
+pub fn next_run_after(expr: &str, after: DateTime<Local>) -> AppResult<Option<DateTime<Local>>> {
+    let schedule = parse_schedule(expr)?;
+    Ok(schedule.after(&after).next())
+}
+
+/// Validates and normalizes a relative script path so it stays strictly inside `data/scripts/`.
+pub fn sanitize_script_path(input: &str) -> AppResult<String> {
+    let trimmed = input.trim().replace('\\', "/");
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(AppError::BadRequest("Script path cannot be empty".to_string()));
+    }
+    if trimmed.starts_with('/') {
+        return Err(AppError::BadRequest(
+            "Script path must be relative".to_string(),
+        ));
+    }
+
+    let mut clean_parts = Vec::new();
+    for comp in Path::new(&trimmed).components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.is_empty() {
+                    continue;
+                }
+                clean_parts.push(s.to_string());
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(AppError::BadRequest(format!(
+                    "Invalid script path (path traversal denied): '{input}'"
+                )));
+            }
+        }
+    }
+
+    if clean_parts.is_empty() {
+        return Err(AppError::BadRequest("Script path cannot be empty".to_string()));
+    }
+
+    Ok(clean_parts.join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_qinglong_headers() {
+        let src = r#"
+/*
+cron: 15 8 * * * jd_checkin.js
+new Env('京东每日签到');
+*/
+console.log("hello");
+"#;
+        let meta = parse_script_metadata(src);
+        assert_eq!(meta.name.as_deref(), Some("京东每日签到"));
+        assert_eq!(meta.cron.as_deref(), Some("15 8 * * *"));
+    }
+
+    #[test]
+    fn parses_standard_python_headers_and_timeout() {
+        let src = r#"#!/usr/bin/env python3
+# @name: Bilibili Auto Checkin
+# @cron: */30 * * * * *
+# @timeout: 120
+# /// script
+# dependencies = ["httpx"]
+# ///
+print("hi")
+"#;
+        let meta = parse_script_metadata(src);
+        assert_eq!(meta.name.as_deref(), Some("Bilibili Auto Checkin"));
+        assert_eq!(meta.cron.as_deref(), Some("*/30 * * * * *"));
+        assert_eq!(meta.timeout_secs, Some(120));
+    }
+
+    #[test]
+    fn normalizes_5_and_6_field_cron() {
+        assert_eq!(normalize_cron_expr("0 8 * * *").unwrap(), "0 0 8 * * *");
+        assert_eq!(
+            normalize_cron_expr("*/10 * * * * *").unwrap(),
+            "*/10 * * * * *"
+        );
+        assert!(normalize_cron_expr("invalid cron").is_err());
+        assert!(normalize_cron_expr("* * *").is_err());
+    }
+
+    #[test]
+    fn rejects_path_traversal() {
+        assert_eq!(sanitize_script_path("checkin/jd.py").unwrap(), "checkin/jd.py");
+        assert_eq!(sanitize_script_path("./demo.sh").unwrap(), "demo.sh");
+        assert!(sanitize_script_path("../etc/passwd").is_err());
+        assert!(sanitize_script_path("/etc/passwd").is_err());
+        assert!(sanitize_script_path("a/../../b.py").is_err());
+    }
+}

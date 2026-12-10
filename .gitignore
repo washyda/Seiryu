@@ -1,0 +1,22 @@
+# Rust
+/target/
+/backend/target/
+/.cargo/config.toml
+
+# Node / Frontend
+/web/node_modules/
+/web/dist/
+
+# Runtime data & dependency cache
+/data/
+/cache/
+*.db
+*.db-wal
+*.db-shm
+*.log
+.env
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

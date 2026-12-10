@@ -1,0 +1,20 @@
+version: '3.8'
+
+services:
+  seiryu:
+    image: localhost/seiryu:latest
+    container_name: seiryu
+    hostname: seiryu
+    network_mode: bridge
+    ports:
+      - "5700:5700"
+    environment:
+      - SEIRYU_HOST=0.0.0.0
+      - SEIRYU_PORT=5700
+      - SEIRYU_DATA_DIR=/app/data
+      - BUN_INSTALL_CACHE_DIR=/cache/bun
+      - TZ=Asia/Shanghai
+    volumes:
+      - ./data:/app/data
+      - ./cache/bun:/cache/bun
+    restart: unless-stopped
