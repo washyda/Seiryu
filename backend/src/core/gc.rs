@@ -113,12 +113,10 @@ impl GcService {
         let before_total = self.refresh_bun_cache_size().await as i64;
         let mut errors = Vec::new();
 
-        // 1. Clean Bun package cache (`bun pm cache rm`)
+        // 1. Clean Bun package cache (`bun pm cache rm`) with unified config.sh & cache env
+        let base_env = TaskRunner::build_bun_base_env(&self.pool, &self.config).await;
         let mut bun_cmd = Command::new(resolve_bun_bin());
-        bun_cmd.args(["pm", "cache", "rm"]);
-        if let Some(ref dir) = self.config.bun_cache_dir {
-            bun_cmd.env("BUN_INSTALL_CACHE_DIR", dir);
-        }
+        bun_cmd.args(["pm", "cache", "rm"]).envs(&base_env);
         match bun_cmd.output().await {
             Ok(out) if !out.status.success() => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();

@@ -231,15 +231,11 @@ async fn require_auth(
     } else if rel.starts_with("/ws/") {
         if let Some(ticket) = query_param(req.uri().query(), "ticket") {
             state.auth.consume_ws_ticket(&ticket)?
-        } else if let Some(tok) = query_param(req.uri().query(), "token") {
-            authenticate_token(&state, &tok).await?
         } else {
             return Err(AppError::Unauthorized(
                 "Missing WebSocket authorization ticket".to_string(),
             ));
         }
-    } else if let Some(tok) = query_param(req.uri().query(), "token") {
-        authenticate_token(&state, &tok).await?
     } else {
         return Err(AppError::Unauthorized(
             "Missing authorization token".to_string(),

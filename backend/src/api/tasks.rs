@@ -33,6 +33,7 @@ pub struct UpdateTaskRequest {
     pub enabled: Option<bool>,
     pub pinned: Option<bool>,
     pub labels: Option<String>,
+    pub cron_locked: Option<bool>,
     pub timeout_secs: Option<i64>,
     pub runtime: Option<String>,
 }
@@ -182,7 +183,7 @@ pub async fn update_task(
         .await?
         .ok_or_else(|| AppError::NotFound(format!("Task not found: {id}")))?;
 
-    let name = req.name.unwrap_or(existing.name);
+    let name = req.name.unwrap_or_else(|| existing.name.clone());
     let cron_expr = match req.cron_expr {
         Some(Some(raw)) => {
             let trimmed = raw.trim().to_string();
@@ -194,7 +195,7 @@ pub async fn update_task(
             }
         }
         Some(None) => None,
-        None => existing.cron_expr,
+        None => existing.cron_expr.clone(),
     };
     let enabled = req
         .enabled
@@ -216,15 +217,24 @@ pub async fn update_task(
         None => existing.runtime,
     };
 
+    let metadata_changed = name != existing.name
+        || cron_expr != existing.cron_expr
+        || timeout_secs != existing.timeout_secs;
+    let cron_locked = req
+        .cron_locked
+        .map(|b| if b { 1 } else { 0 })
+        .unwrap_or_else(|| if metadata_changed { 1 } else { existing.cron_locked });
+
     let now = Utc::now().to_rfc3339();
     sqlx::query(
-        "UPDATE tasks SET name = ?, cron_expr = ?, enabled = ?, pinned = ?, labels = ?, timeout_secs = ?, runtime = ?, updated_at = ? WHERE id = ?",
+        "UPDATE tasks SET name = ?, cron_expr = ?, enabled = ?, pinned = ?, labels = ?, cron_locked = ?, timeout_secs = ?, runtime = ?, updated_at = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(&cron_expr)
     .bind(enabled)
     .bind(pinned)
     .bind(labels.trim())
+    .bind(cron_locked)
     .bind(timeout_secs)
     .bind(&runtime)
     .bind(&now)

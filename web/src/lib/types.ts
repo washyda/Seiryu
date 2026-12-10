@@ -8,7 +8,7 @@ export interface AuthResponse {
   user: UserPublic;
 }
 
-export interface TaskView {
+export interface Task {
   id: string;
   name: string;
   script_path: string;
@@ -17,6 +17,8 @@ export interface TaskView {
   enabled: number;
   pinned: number;
   labels: string;
+  subscription_id: string | null;
+  cron_locked: number;
   timeout_secs: number;
   precache_status: 'idle' | 'running' | 'ready' | 'failed' | string;
   precache_error: string | null;
@@ -27,6 +29,9 @@ export interface TaskView {
   next_run_at: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface TaskView extends Task {
   is_running: boolean;
   active_run_id: string | null;
 }
@@ -54,13 +59,13 @@ export interface ScriptContentResponse {
   content: string;
   metadata: ScriptMetadata;
   runtime: string;
-  task: TaskView | null;
+  task: Task | null;
 }
 
 export interface SaveScriptResponse {
   path: string;
   metadata: ScriptMetadata;
-  task: TaskView | null;
+  task: Task | null;
   precache_triggered: boolean;
 }
 
@@ -159,6 +164,7 @@ export interface SystemInfoResponse {
 export type LogEvent =
   | {
       type: 'log';
+      seq?: number;
       stream: 'stdout' | 'stderr' | 'system' | string;
       line: string;
       ts: string;

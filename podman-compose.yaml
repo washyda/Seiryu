@@ -5,6 +5,7 @@ services:
     image: localhost/seiryu:latest
     container_name: seiryu
     hostname: seiryu
+    init: true
     network_mode: bridge
     ports:
       - "5700:5700"

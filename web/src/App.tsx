@@ -1,5 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
-import { Badge, Button, Layout, Menu, Popconfirm, Space, Spin, Tooltip } from 'antd';
+import { App as AntdApp, Badge, Button, Layout, Menu, Popconfirm, Space, Spin, Tooltip } from 'antd';
 import {
   CodeOutlined,
   ContainerOutlined,
@@ -15,7 +15,7 @@ import {
   SettingOutlined
 } from '@ant-design/icons';
 import { api, getStoredToken, setStoredToken, setUnauthorizedHandler } from './lib/api';
-import { useAppTheme, type ThemeMode } from './lib/theme';
+import { useAppTheme, type ListDensity, type ThemeMode } from './lib/theme';
 import type { AuthResponse, UserPublic } from './lib/types';
 import LogDrawer from './components/LogDrawer';
 import LoginPage from './pages/LoginPage';
@@ -33,16 +33,56 @@ const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 const { Sider, Content } = Layout;
 
 export default function App() {
-  const { isDark, setMode } = useAppTheme();
+  const { modal } = AntdApp.useApp();
+  const { isDark, setMode, setDensity } = useAppTheme();
   const [loading, setLoading] = useState(true);
   const [initialized, setInitialized] = useState(true);
   const [user, setUser] = useState<UserPublic | null>(null);
   const [collapsed, setCollapsed] = useState(false);
 
   const [activeKey, setActiveKey] = useState('dashboard');
+  const [scriptsDirty, setScriptsDirty] = useState(false);
   const [selectedScript, setSelectedScript] = useState<string | null>(null);
   const [activeRun, setActiveRun] = useState<{ id: string; title: string } | null>(null);
   const [runningCount, setRunningCount] = useState(0);
+
+  const applyServerAppearance = useCallback(
+    (s: Record<string, string>) => {
+      if (s.theme === 'light' || s.theme === 'dark' || s.theme === 'system') {
+        setMode(s.theme as ThemeMode);
+      }
+      if (s.list_density === 'comfortable' || s.list_density === 'compact') {
+        setDensity(s.list_density as ListDensity);
+      }
+    },
+    [setMode, setDensity]
+  );
+
+  const navigateTo = useCallback(
+    (nextKey: string, after?: () => void) => {
+      if (nextKey === activeKey) {
+        after?.();
+        return;
+      }
+      if (scriptsDirty) {
+        modal.confirm({
+          title: '当前脚本有未保存的修改',
+          content: '切换页面将丢失未保存的内容，确认离开吗？',
+          okText: '放弃修改',
+          cancelText: '取消',
+          onOk: () => {
+            setScriptsDirty(false);
+            setActiveKey(nextKey);
+            after?.();
+          }
+        });
+        return;
+      }
+      setActiveKey(nextKey);
+      after?.();
+    },
+    [activeKey, scriptsDirty, modal]
+  );
 
   const logout = useCallback(() => {
     setStoredToken(null);
@@ -58,14 +98,7 @@ export default function App() {
         if (st.initialized && getStoredToken()) {
           try {
             setUser(await api.authMe());
-            api
-              .getSettings()
-              .then((s) => {
-                if (s.theme === 'light' || s.theme === 'dark' || s.theme === 'system') {
-                  setMode(s.theme as ThemeMode);
-                }
-              })
-              .catch(() => {});
+            api.getSettings().then(applyServerAppearance).catch(() => {});
           } catch {
             setStoredToken(null);
             setUser(null);
@@ -110,14 +143,7 @@ export default function App() {
     setStoredToken(res.token);
     setInitialized(true);
     setUser(res.user);
-    api
-      .getSettings()
-      .then((s) => {
-        if (s.theme === 'light' || s.theme === 'dark' || s.theme === 'system') {
-          setMode(s.theme as ThemeMode);
-        }
-      })
-      .catch(() => {});
+    api.getSettings().then(applyServerAppearance).catch(() => {});
   };
 
   if (loading) {
@@ -141,8 +167,7 @@ export default function App() {
 
   const openLog = (runId: string, title: string) => setActiveRun({ id: runId, title });
   const openScript = (path: string) => {
-    setSelectedScript(path);
-    setActiveKey('scripts');
+    navigateTo('scripts', () => setSelectedScript(path));
   };
 
   const menuItems = [
@@ -221,7 +246,7 @@ export default function App() {
               mode="inline"
               selectedKeys={[activeKey]}
               items={menuItems}
-              onClick={({ key }) => setActiveKey(key)}
+              onClick={({ key }) => navigateTo(key)}
               style={{ borderInlineEnd: 'none', background: 'transparent' }}
             />
           </div>
@@ -277,7 +302,7 @@ export default function App() {
             <DashboardPage
               onOpenLog={openLog}
               onOpenScript={openScript}
-              onNavigate={setActiveKey}
+              onNavigate={navigateTo}
             />
           )}
           {activeKey === 'tasks' && (
@@ -287,7 +312,11 @@ export default function App() {
           {activeKey === 'envs' && <EnvsPage />}
           {activeKey === 'config' && <ConfigFilePage />}
           {activeKey === 'scripts' && (
-            <ScriptsPage initialPath={selectedScript} onOpenLog={openLog} />
+            <ScriptsPage
+              initialPath={selectedScript}
+              onOpenLog={openLog}
+              onDirtyChange={setScriptsDirty}
+            />
           )}
           {activeKey === 'deps' && <DepsPage />}
           {activeKey === 'runs' && <RunsPage />}

@@ -11,27 +11,71 @@ pub fn generate_totp_secret() -> String {
     base32_encode(&bytes)
 }
 
+fn percent_encode(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub fn build_otpauth_uri(username: &str, secret: &str) -> String {
-    format!("otpauth://totp/Seiryu:{username}?secret={secret}&issuer=Seiryu&digits=6&period=30")
+    let encoded_user = percent_encode(username);
+    format!("otpauth://totp/Seiryu:{encoded_user}?secret={secret}&issuer=Seiryu&digits=6&period=30")
+}
+
+/// Verifies a 6-digit TOTP code within a +/-1 time step window and returns the matched
+/// counter step if it is strictly greater than `min_exclusive_step` (replay protection).
+pub fn verify_totp_step(
+    secret_b32: &str,
+    code: &str,
+    unix_secs: u64,
+    min_exclusive_step: Option<u64>,
+) -> Option<u64> {
+    let trimmed = code.trim();
+    if trimmed.len() != 6 || !trimmed.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let secret = base32_decode(secret_b32)?;
+    let step = unix_secs / 30;
+    let mut prev_ctr: Option<u64> = None;
+    for offset in [-1i64, 0, 1] {
+        let ctr = (step as i64 + offset).max(0) as u64;
+        if prev_ctr == Some(ctr) {
+            continue;
+        }
+        prev_ctr = Some(ctr);
+        if min_exclusive_step.is_some_and(|last| ctr <= last) {
+            continue;
+        }
+        let expected = format!("{:06}", hotp(&secret, ctr));
+        if ct_eq_bytes(expected.as_bytes(), trimmed.as_bytes()) {
+            return Some(ctr);
+        }
+    }
+    None
 }
 
 pub fn verify_totp_code(secret_b32: &str, code: &str, unix_secs: u64) -> bool {
-    let trimmed = code.trim();
-    if trimmed.len() != 6 || !trimmed.chars().all(|c| c.is_ascii_digit()) {
-        return false;
-    }
-    let Some(secret) = base32_decode(secret_b32) else {
-        return false;
-    };
-    let step = unix_secs / 30;
-    // Allow +-1 time step (30s drift window)
-    for offset in [-1i64, 0, 1] {
-        let ctr = (step as i64 + offset).max(0) as u64;
-        if format!("{:06}", hotp(&secret, ctr)) == trimmed {
-            return true;
-        }
-    }
-    false
+    verify_totp_step(secret_b32, code, unix_secs, None).is_some()
 }
 
 pub fn current_totp_code(secret_b32: &str, unix_secs: u64) -> Option<String> {
@@ -196,5 +240,21 @@ mod tests {
         assert!(verify_totp_code(&secret, &code, now));
         assert!(verify_totp_code(&secret, &code, now + 29));
         assert!(!verify_totp_code(&secret, "000000", now + 300));
+
+        let step = verify_totp_step(&secret, &code, now, None).expect("matched step");
+        assert!(verify_totp_step(&secret, &code, now, Some(step)).is_none());
+        let next_code = current_totp_code(&secret, now + 30).unwrap();
+        let next_step = verify_totp_step(&secret, &next_code, now + 30, Some(step))
+            .expect("next step allowed");
+        assert_eq!(next_step, step + 1);
+    }
+
+    #[test]
+    fn encodes_special_characters_in_otpauth_uri() {
+        let uri = build_otpauth_uri("alice & bob?x=1", "JBSWY3DPEHPK3PXP");
+        assert_eq!(
+            uri,
+            "otpauth://totp/Seiryu:alice%20%26%20bob%3Fx%3D1?secret=JBSWY3DPEHPK3PXP&issuer=Seiryu&digits=6&period=30"
+        );
     }
 }

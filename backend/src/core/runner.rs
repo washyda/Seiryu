@@ -8,7 +8,7 @@ use dashmap::DashMap;
 use sqlx::SqlitePool;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::AppConfig;
@@ -20,8 +20,29 @@ use crate::models::{EnvMergeRule, EnvVar, Task};
 
 #[derive(Clone)]
 struct RunningHandle {
-    pid: Option<u32>,
     cancel: CancellationToken,
+    done: watch::Receiver<bool>,
+}
+
+struct ActiveRunGuard {
+    runner: Arc<TaskRunner>,
+    task_id: String,
+    run_id: String,
+    done_tx: watch::Sender<bool>,
+}
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        self.runner.active_runs.remove(&self.run_id);
+        if let Some(cur) = self.runner.active_by_task.get(&self.task_id) {
+            if cur.value() == &self.run_id {
+                drop(cur);
+                self.runner.active_by_task.remove(&self.task_id);
+            }
+        }
+        self.runner.log_hub.close_channel(&self.run_id);
+        self.done_tx.send_replace(true);
+    }
 }
 
 pub struct TaskRunner {
@@ -126,11 +147,12 @@ impl TaskRunner {
         self.log_hub.open_channel(&run_id);
 
         let cancel = CancellationToken::new();
+        let (done_tx, done_rx) = watch::channel(false);
         self.active_runs.insert(
             run_id.clone(),
             RunningHandle {
-                pid: None,
                 cancel: cancel.clone(),
+                done: done_rx,
             },
         );
 
@@ -140,7 +162,16 @@ impl TaskRunner {
 
         tokio::spawn(async move {
             runner
-                .execute_lifecycle(task, run_id_clone, trigger, abs_script, abs_log_path, merged_envs, cancel)
+                .execute_lifecycle(
+                    task,
+                    run_id_clone,
+                    trigger,
+                    abs_script,
+                    abs_log_path,
+                    merged_envs,
+                    cancel,
+                    done_tx,
+                )
                 .await;
         });
 
@@ -151,10 +182,8 @@ impl TaskRunner {
         let Some(handle) = self.active_runs.get(run_id).map(|h| h.clone()) else {
             return Ok(false);
         };
+        // Signal ownership lives exclusively in execute_lifecycle to prevent double killpg/PID reuse races
         handle.cancel.cancel();
-        if let Some(pid) = handle.pid {
-            kill_process_tree(pid).await;
-        }
         Ok(true)
     }
 
@@ -167,12 +196,56 @@ impl TaskRunner {
 
     pub async fn kill_all(&self) {
         let handles: Vec<RunningHandle> = self.active_runs.iter().map(|e| e.value().clone()).collect();
-        for h in handles {
+        for h in &handles {
             h.cancel.cancel();
-            if let Some(pid) = h.pid {
-                kill_process_tree(pid).await;
+        }
+        let wait_all = async {
+            for mut h in handles {
+                let _ = h.done.wait_for(|&done| done).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(2), wait_all).await;
+    }
+
+    async fn load_config_sh_env(config: &AppConfig, env_map: &mut BTreeMap<String, String>) {
+        if let Ok(cfg_text) = tokio::fs::read_to_string(config.config_file_path()).await {
+            for (k, v) in crate::api::config_file::parse_config_sh_exports(&cfg_text) {
+                env_map.insert(k, v);
             }
         }
+    }
+
+    async fn apply_bun_runtime_env(
+        pool: &SqlitePool,
+        config: &AppConfig,
+        env_map: &mut BTreeMap<String, String>,
+    ) {
+        env_map.insert(
+            "BUN_INSTALL_CACHE_DIR".to_string(),
+            config.effective_bun_cache_dir().to_string_lossy().to_string(),
+        );
+        if let Ok(Some(reg)) = sqlx::query_scalar::<_, String>(
+            "SELECT value FROM settings WHERE key = 'npm_registry'",
+        )
+        .fetch_optional(pool)
+        .await
+        {
+            if !reg.trim().is_empty() {
+                env_map.insert("NPM_CONFIG_REGISTRY".to_string(), reg.trim().to_string());
+            }
+        }
+    }
+
+    /// Builds shared base environment variables for Bun tooling (`precache_task`, `GcService`),
+    /// merging `data/config.sh` exports, `effective_bun_cache_dir()`, and `settings.npm_registry`.
+    pub async fn build_bun_base_env(
+        pool: &SqlitePool,
+        config: &AppConfig,
+    ) -> BTreeMap<String, String> {
+        let mut env_map = BTreeMap::new();
+        Self::load_config_sh_env(config, &mut env_map).await;
+        Self::apply_bun_runtime_env(pool, config, &mut env_map).await;
+        env_map
     }
 
     async fn build_env_map(
@@ -200,11 +273,7 @@ impl TaskRunner {
         let mut env_map = BTreeMap::new();
 
         // 1. Load optional global defaults from data/config.sh (`export KEY=VAL`)
-        if let Ok(cfg_text) = tokio::fs::read_to_string(self.config.config_file_path()).await {
-            for (k, v) in crate::api::config_file::parse_config_sh_exports(&cfg_text) {
-                env_map.insert(k, v);
-            }
-        }
+        Self::load_config_sh_env(&self.config, &mut env_map).await;
 
         // 2. Overlay managed env_vars (multi-account pool takes priority over config.sh)
         for (k, v) in merge_env_vars(&vars, &rules, &default_delim) {
@@ -224,22 +293,7 @@ impl TaskRunner {
             self.config.notify_internal_token.clone(),
         );
 
-        if let Some(ref dir) = self.config.bun_cache_dir {
-            env_map.insert(
-                "BUN_INSTALL_CACHE_DIR".to_string(),
-                dir.to_string_lossy().to_string(),
-            );
-        }
-        if let Ok(Some(reg)) = sqlx::query_scalar::<_, String>(
-            "SELECT value FROM settings WHERE key = 'npm_registry'",
-        )
-        .fetch_optional(&self.pool)
-        .await
-        {
-            if !reg.trim().is_empty() {
-                env_map.insert("NPM_CONFIG_REGISTRY".to_string(), reg.trim().to_string());
-            }
-        }
+        Self::apply_bun_runtime_env(&self.pool, &self.config, &mut env_map).await;
 
         Ok(env_map)
     }
@@ -254,7 +308,14 @@ impl TaskRunner {
         abs_log_path: std::path::PathBuf,
         merged_envs: BTreeMap<String, String>,
         cancel: CancellationToken,
+        done_tx: watch::Sender<bool>,
     ) {
+        let _active_guard = ActiveRunGuard {
+            runner: Arc::clone(&self),
+            task_id: task.id.clone(),
+            run_id: run_id.clone(),
+            done_tx,
+        };
         let started = Instant::now();
         let file = match tokio::fs::File::create(&abs_log_path).await {
             Ok(f) => f,
@@ -269,38 +330,65 @@ impl TaskRunner {
         let log_hub = Arc::clone(&self.log_hub);
         let run_id_writer = run_id.clone();
 
-        // Dedicated non-blocking log writer + broadcast pump with adaptive flush batching
+        // Dedicated non-blocking log writer + broadcast pump with adaptive flush batching.
+        // Events are broadcast strictly AFTER flushing their newline-terminated bytes to disk,
+        // pairing each line with a monotonic 1-based `seq` for exact WS replay deduplication.
         let writer_handle = tokio::spawn(async move {
             let mut writer = BufWriter::new(file);
             let mut tail_lines: Vec<String> = Vec::new();
+            let mut pending: Vec<LogEvent> = Vec::new();
+            let mut seq: u64 = 0;
             let mut last_flush = Instant::now();
-            while let Some((stream, line)) = line_rx.recv().await {
+            while let Some((stream, raw_line)) = line_rx.recv().await {
+                let line = if raw_line.contains(['\r', '\n']) {
+                    raw_line.replace(['\r', '\n'], " ")
+                } else {
+                    raw_line
+                };
                 let ts = Utc::now().to_rfc3339();
+                seq += 1;
                 let _ = writer.write_all(line.as_bytes()).await;
                 let _ = writer.write_all(b"\n").await;
 
-                // Flush immediately when caught up (real-time tailing) or at least every 100ms
-                if line_rx.is_empty() || last_flush.elapsed() >= Duration::from_millis(100) {
-                    let _ = writer.flush().await;
-                    last_flush = Instant::now();
-                }
-
-                log_hub.publish(
-                    &run_id_writer,
-                    LogEvent::Log {
-                        stream,
-                        line: line.clone(),
-                        ts,
-                    },
-                );
+                pending.push(LogEvent::Log {
+                    seq: Some(seq),
+                    stream,
+                    line: line.clone(),
+                    ts,
+                });
                 tail_lines.push(line);
                 if tail_lines.len() > 25 {
                     tail_lines.remove(0);
                 }
+
+                // Flush immediately when caught up (real-time tailing) or at least every 100ms / 128 lines
+                if line_rx.is_empty()
+                    || last_flush.elapsed() >= Duration::from_millis(100)
+                    || pending.len() >= 128
+                {
+                    let _ = writer.flush().await;
+                    last_flush = Instant::now();
+                    for evt in pending.drain(..) {
+                        log_hub.publish(&run_id_writer, evt);
+                    }
+                }
             }
             let _ = writer.flush().await;
+            for evt in pending.drain(..) {
+                log_hub.publish(&run_id_writer, evt);
+            }
             tail_lines.join("\n")
         });
+
+        if cancel.is_cancelled() {
+            let msg = "[seiryu] process killed by user".to_string();
+            let _ = line_tx.send(("system".to_string(), msg.clone())).await;
+            drop(line_tx);
+            let tail = writer_handle.await.unwrap_or(msg);
+            self.finish_run(&task, &run_id, "killed", None, started, &tail)
+                .await;
+            return;
+        }
 
         let spec = build_exec_command(&task.runtime, &abs_script);
         let header_line = format!(
@@ -341,9 +429,6 @@ impl TaskRunner {
 
         let pid = child.id();
         if let Some(p) = pid {
-            if let Some(mut entry) = self.active_runs.get_mut(&run_id) {
-                entry.pid = Some(p);
-            }
             let _ = sqlx::query("UPDATE task_runs SET pid = ? WHERE id = ?")
                 .bind(p as i64)
                 .bind(&run_id)
@@ -391,10 +476,7 @@ impl TaskRunner {
             }
             _ = cancel.cancelled() => {
                 let _ = line_tx.send(("system".to_string(), "[seiryu] process killed by user".to_string())).await;
-                if let Some(p) = pid {
-                    kill_process_tree(p).await;
-                }
-                let _ = child.wait().await;
+                terminate_child_process_tree(&mut child, pid).await;
                 ("killed", None)
             }
             _ = timeout_fut => {
@@ -402,19 +484,21 @@ impl TaskRunner {
                     "system".to_string(),
                     format!("[seiryu] execution timed out after {}s; terminating process tree", task.timeout_secs)
                 )).await;
-                if let Some(p) = pid {
-                    kill_process_tree(p).await;
-                }
-                let _ = child.wait().await;
+                terminate_child_process_tree(&mut child, pid).await;
                 ("timeout", None)
             }
         };
 
-        if let Some(h) = stdout_task {
-            let _ = h.await;
-        }
-        if let Some(h) = stderr_task {
-            let _ = h.await;
+        let forced_stop = matches!(final_status, "killed" | "timeout");
+        for stream_task in [stdout_task, stderr_task].into_iter().flatten() {
+            if forced_stop {
+                let mut h = stream_task;
+                if tokio::time::timeout(Duration::from_secs(1), &mut h).await.is_err() {
+                    h.abort();
+                }
+            } else {
+                let _ = stream_task.await;
+            }
         }
 
         let duration_ms = started.elapsed().as_millis() as i64;
@@ -540,26 +624,14 @@ impl TaskRunner {
         .execute(&pool)
         .await;
 
+        let base_env = Self::build_bun_base_env(&pool, &config).await;
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args)
             .current_dir(config.scripts_dir())
+            .envs(&base_env)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-
-        if let Some(ref dir) = config.bun_cache_dir {
-            cmd.env("BUN_INSTALL_CACHE_DIR", dir);
-        }
-        if let Ok(Some(reg)) = sqlx::query_scalar::<_, String>(
-            "SELECT value FROM settings WHERE key = 'npm_registry'",
-        )
-        .fetch_optional(&pool)
-        .await
-        {
-            if !reg.trim().is_empty() {
-                cmd.env("NPM_CONFIG_REGISTRY", reg.trim());
-            }
-        }
 
         let res = tokio::time::timeout(Duration::from_secs(180), cmd.output()).await;
         let done_at = Utc::now().to_rfc3339();
@@ -695,21 +767,35 @@ async fn pump_stream<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-/// Sends SIGTERM to the entire Unix process group, waits briefly, then escalates to SIGKILL.
+/// Sends SIGTERM to the Unix process group owned exclusively by `child`, awaits early exit up to
+/// 300ms while `child` remains unreaped (preventing PID/PGID reuse), and escalates to SIGKILL on timeout.
 #[cfg(unix)]
-pub async fn kill_process_tree(pid: u32) {
-    let pgid = pid as libc::pid_t;
-    unsafe {
-        libc::killpg(pgid, libc::SIGTERM);
+async fn terminate_child_process_tree(child: &mut tokio::process::Child, pid: Option<u32>) {
+    if let Some(p) = pid {
+        let pgid = p as libc::pid_t;
+        unsafe {
+            libc::killpg(pgid, libc::SIGTERM);
+        }
+        if tokio::time::timeout(Duration::from_millis(300), child.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        unsafe {
+            libc::killpg(pgid, libc::SIGKILL);
+        }
+    } else {
+        let _ = child.start_kill();
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    unsafe {
-        libc::killpg(pgid, libc::SIGKILL);
-    }
+    let _ = child.wait().await;
 }
 
 #[cfg(not(unix))]
-pub async fn kill_process_tree(_pid: u32) {}
+async fn terminate_child_process_tree(child: &mut tokio::process::Child, _pid: Option<u32>) {
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+}
 
 /// Pure function merging same-key multi-account environment variables using per-key or default delimiter.
 pub fn merge_env_vars(

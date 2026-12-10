@@ -9,7 +9,7 @@ use tokio::net::TcpListener;
 
 #[tokio::test]
 async fn qinglong_parity_subscriptions_apps_config_sh_and_login_logs() {
-    let srv = TestServer::start().await;
+    let srv = TestServer::start_with_trusted_proxies("127.0.0.1/8").await;
     let token = srv.setup_admin().await;
 
     // 1. Login logs capture failed + successful logins
@@ -149,7 +149,22 @@ async fn qinglong_parity_subscriptions_apps_config_sh_and_login_logs() {
         .await
         .unwrap();
     assert_eq!(synced["subscription"]["status"], "success");
-    assert_eq!(synced["synced_scripts"][0], "subs/remote_checkin.sh");
+    let synced_path = synced["synced_scripts"][0].as_str().unwrap().to_string();
+    let short_id: String = sub_id
+        .chars()
+        .rev()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    assert!(
+        synced_path.starts_with("subs/")
+            && synced_path.contains(&short_id)
+            && synced_path.ends_with("/remote_checkin.sh"),
+        "unexpected single-file subscription path: {synced_path}"
+    );
 
     let tasks: Vec<Value> = srv
         .client
@@ -163,7 +178,7 @@ async fn qinglong_parity_subscriptions_apps_config_sh_and_login_logs() {
         .unwrap();
     let task = tasks
         .iter()
-        .find(|t| t["script_path"] == "subs/remote_checkin.sh")
+        .find(|t| t["script_path"] == synced_path)
         .expect("synced task should exist");
     assert_eq!(task["name"], "远程拉取签到");
     assert_eq!(task["cron_expr"], "30 7 * * *");
@@ -211,11 +226,22 @@ async fn qinglong_parity_subscriptions_apps_config_sh_and_login_logs() {
     }
     assert!(log_out.contains("CFG=hello_from_config_sh"), "got: {log_out}");
 
-    // 5. Two-Factor Auth (TOTP) setup -> enable -> login enforcement -> disable
+    // 5. Two-Factor Auth (TOTP) setup -> password check -> enable & revoke -> replay block -> disable
+    let bad_setup = srv
+        .client
+        .post(format!("{}/api/v1/auth/2fa/setup", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({ "password": "wrong-password" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_setup.status(), 400);
+
     let setup_2fa: Value = srv
         .client
         .post(format!("{}/api/v1/auth/2fa/setup", srv.base_url))
         .bearer_auth(&token)
+        .json(&json!({ "password": "password123" }))
         .send()
         .await
         .unwrap()
@@ -223,18 +249,41 @@ async fn qinglong_parity_subscriptions_apps_config_sh_and_login_logs() {
         .await
         .unwrap();
     let secret = setup_2fa["secret"].as_str().unwrap();
-    let now_secs = chrono::Utc::now().timestamp() as u64;
-    let code = seiryu::core::totp::current_totp_code(secret, now_secs).unwrap();
+    let base_step = chrono::Utc::now().timestamp() as u64 / 30;
+    let code = seiryu::core::totp::current_totp_code(secret, base_step * 30).unwrap();
+    let next_code = seiryu::core::totp::current_totp_code(secret, (base_step + 1) * 30).unwrap();
+
+    let bad_enable = srv
+        .client
+        .post(format!("{}/api/v1/auth/2fa/enable", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({ "code": code, "password": "wrong-password" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_enable.status(), 400);
 
     let enable_resp = srv
         .client
         .post(format!("{}/api/v1/auth/2fa/enable", srv.base_url))
         .bearer_auth(&token)
-        .json(&json!({ "code": code }))
+        .json(&json!({ "code": code, "password": "password123" }))
         .send()
         .await
         .unwrap();
     assert_eq!(enable_resp.status(), 200);
+    let enable_body: Value = enable_resp.json().await.unwrap();
+    let post_2fa_token = enable_body["token"].as_str().expect("fresh token after 2fa enable").to_string();
+
+    // Old JWT issued prior to enabling 2FA is immediately revoked
+    let revoked_after_2fa = srv
+        .client
+        .get(format!("{}/api/v1/auth/me", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked_after_2fa.status(), 401);
 
     // Login without TOTP code must be rejected with TOTP_REQUIRED
     let no_totp = srv
@@ -247,11 +296,21 @@ async fn qinglong_parity_subscriptions_apps_config_sh_and_login_logs() {
     assert_eq!(no_totp.status(), 401);
     assert!(no_totp.text().await.unwrap().contains("TOTP_REQUIRED"));
 
-    // Login with valid TOTP code succeeds
-    let with_totp = srv
+    // Replaying the exact same TOTP code consumed during activation must fail
+    let replayed_totp = srv
         .client
         .post(format!("{}/api/v1/auth/login", srv.base_url))
         .json(&json!({ "username": "admin", "password": "password123", "totp_code": code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replayed_totp.status(), 401);
+
+    // Login with the next valid TOTP time step succeeds
+    let with_totp = srv
+        .client
+        .post(format!("{}/api/v1/auth/login", srv.base_url))
+        .json(&json!({ "username": "admin", "password": "password123", "totp_code": next_code }))
         .send()
         .await
         .unwrap();
@@ -261,7 +320,7 @@ async fn qinglong_parity_subscriptions_apps_config_sh_and_login_logs() {
     let dis = srv
         .client
         .post(format!("{}/api/v1/auth/2fa/disable", srv.base_url))
-        .bearer_auth(&token)
+        .bearer_auth(&post_2fa_token)
         .json(&json!({ "password": "password123" }))
         .send()
         .await
@@ -271,7 +330,7 @@ async fn qinglong_parity_subscriptions_apps_config_sh_and_login_logs() {
     let rename: Value = srv
         .client
         .put(format!("{}/api/v1/auth/username", srv.base_url))
-        .bearer_auth(&token)
+        .bearer_auth(&post_2fa_token)
         .json(&json!({ "new_username": "seiryu_boss", "password": "password123" }))
         .send()
         .await
@@ -286,7 +345,7 @@ async fn qinglong_parity_subscriptions_apps_config_sh_and_login_logs() {
     let stale_after_rename = srv
         .client
         .get(format!("{}/api/v1/auth/me", srv.base_url))
-        .bearer_auth(&token)
+        .bearer_auth(&post_2fa_token)
         .send()
         .await
         .unwrap();
@@ -598,4 +657,232 @@ async fn audit_hardening_sub_cron_api_scopes_default_timeout_and_helper_save() {
         .bearer_auth(&token)
         .send()
         .await;
+}
+
+#[tokio::test]
+async fn subscription_isolation_cron_lock_mutex_size_cap_cleanup_and_bun_env() {
+    let srv = TestServer::start().await;
+    let token = srv.setup_admin().await;
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    let mock_app = Router::new()
+        .route(
+            "/a/index.sh",
+            get(|| async { "#!/usr/bin/env bash\n# cron: 0 6 * * *\n# new Env('源A')\necho A\n" }),
+        )
+        .route(
+            "/b/index.sh",
+            get(|| async { "#!/usr/bin/env bash\n# cron: 0 7 * * *\n# new Env('源B')\necho B\n" }),
+        )
+        .route("/huge.sh", get(|| async { "x".repeat(5 * 1024 * 1024) }));
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    // 1. Same filename `index.sh` from two subscriptions does not collide
+    let sub_a: Value = srv
+        .client
+        .post(format!("{}/api/v1/subscriptions", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": "same",
+            "url": format!("http://127.0.0.1:{mock_port}/a/index.sh"),
+            "sub_type": "file"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sub_b: Value = srv
+        .client
+        .post(format!("{}/api/v1/subscriptions", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": "same",
+            "url": format!("http://127.0.0.1:{mock_port}/b/index.sh"),
+            "sub_type": "file"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sub_a_id = sub_a["id"].as_str().unwrap();
+    let sub_b_id = sub_b["id"].as_str().unwrap();
+
+    let sync_a: Value = srv
+        .client
+        .post(format!("{}/api/v1/subscriptions/{sub_a_id}/sync", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sync_b: Value = srv
+        .client
+        .post(format!("{}/api/v1/subscriptions/{sub_b_id}/sync", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let path_a = sync_a["synced_scripts"][0].as_str().unwrap();
+    let path_b = sync_b["synced_scripts"][0].as_str().unwrap();
+    assert_ne!(path_a, path_b);
+
+    // 2. User-customized cron survives re-sync and script editor save
+    let tasks: Vec<Value> = srv
+        .client
+        .get(format!("{}/api/v1/tasks", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let task_a = tasks.iter().find(|t| t["script_path"] == path_a).unwrap();
+    let task_a_id = task_a["id"].as_str().unwrap();
+    let patched: Value = srv
+        .client
+        .patch(format!("{}/api/v1/tasks/{task_a_id}", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({ "cron_expr": "17 9 * * *", "name": "我的自定义名称" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched["cron_locked"], 1);
+
+    let resync = srv
+        .client
+        .post(format!("{}/api/v1/subscriptions/{sub_a_id}/sync", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resync.status(), 200);
+
+    let task_after_sync: Value = srv
+        .client
+        .get(format!("{}/api/v1/tasks/{task_a_id}", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(task_after_sync["cron_expr"], "17 9 * * *");
+    assert_eq!(task_after_sync["name"], "我的自定义名称");
+
+    // 3. Shared active_subs mutex rejects overlapping manual sync and delete with 409
+    srv.state.active_subs.insert(sub_a_id.to_string(), ());
+    let busy_sync = srv
+        .client
+        .post(format!("{}/api/v1/subscriptions/{sub_a_id}/sync", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(busy_sync.status(), 409);
+    let busy_del = srv
+        .client
+        .delete(format!("{}/api/v1/subscriptions/{sub_a_id}", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(busy_del.status(), 409);
+    srv.state.active_subs.remove(sub_a_id);
+
+    // 4. Oversized single-file subscription (> 4 MiB) is rejected
+    let huge_sub: Value = srv
+        .client
+        .post(format!("{}/api/v1/subscriptions", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": "huge",
+            "url": format!("http://127.0.0.1:{mock_port}/huge.sh"),
+            "sub_type": "file"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let huge_sync = srv
+        .client
+        .post(format!(
+            "{}/api/v1/subscriptions/{}/sync",
+            srv.base_url,
+            huge_sub["id"].as_str().unwrap()
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(huge_sync.status(), 400);
+
+    // 5. Deleting a subscription cleans up its synced file and owned task
+    let abs_a = srv.state.config.scripts_dir().join(path_a);
+    assert!(abs_a.exists());
+    let del_a = srv
+        .client
+        .delete(format!("{}/api/v1/subscriptions/{sub_a_id}", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_a.status(), 200);
+    assert!(!abs_a.exists());
+    let gone_task = srv
+        .client
+        .get(format!("{}/api/v1/tasks/{task_a_id}", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gone_task.status(), 404);
+
+    // 6. Unified Bun base env loads config.sh proxies, effective cache dir, and npm_registry override
+    tokio::fs::write(
+        srv.state.config.config_file_path(),
+        "export HTTP_PROXY=\"http://127.0.0.1:7890\"\nexport NPM_CONFIG_REGISTRY=\"https://from-config.example\"\n",
+    )
+    .await
+    .unwrap();
+    let _ = srv
+        .client
+        .put(format!("{}/api/v1/settings", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({ "npm_registry": "https://registry.npmmirror.com" }))
+        .send()
+        .await
+        .unwrap();
+    let bun_env = seiryu::core::runner::TaskRunner::build_bun_base_env(
+        &srv.state.pool,
+        &srv.state.config,
+    )
+    .await;
+    assert_eq!(bun_env.get("HTTP_PROXY").map(String::as_str), Some("http://127.0.0.1:7890"));
+    assert_eq!(
+        bun_env.get("NPM_CONFIG_REGISTRY").map(String::as_str),
+        Some("https://registry.npmmirror.com")
+    );
+    assert_eq!(
+        bun_env.get("BUN_INSTALL_CACHE_DIR").map(String::as_str),
+        Some(srv.state.config.effective_bun_cache_dir().to_string_lossy().as_ref())
+    );
 }

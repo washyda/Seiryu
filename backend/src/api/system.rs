@@ -66,7 +66,7 @@ pub async fn gc_status(State(state): State<AppState>) -> AppResult<Json<GcStatus
 
 pub async fn get_settings(State(state): State<AppState>) -> AppResult<Json<HashMap<String, String>>> {
     let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT key, value FROM settings WHERE key NOT IN ('jwt_secret', 'totp_secret', 'totp_pending_secret', 'auth_token_version')",
+        "SELECT key, value FROM settings WHERE key NOT IN ('jwt_secret', 'totp_secret', 'totp_pending_secret', 'totp_last_step', 'auth_token_version')",
     )
     .fetch_all(&state.pool)
     .await?;
@@ -139,7 +139,7 @@ pub async fn export_backup(State(state): State<AppState>) -> AppResult<Json<Valu
         .fetch_all(&state.pool)
         .await?;
     let settings_rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT key, value FROM settings WHERE key NOT IN ('jwt_secret', 'totp_secret', 'totp_pending_secret', 'auth_token_version')",
+        "SELECT key, value FROM settings WHERE key NOT IN ('jwt_secret', 'totp_secret', 'totp_pending_secret', 'totp_last_step', 'auth_token_version')",
     )
     .fetch_all(&state.pool)
     .await?;

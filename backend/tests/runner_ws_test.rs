@@ -81,7 +81,22 @@ printf "\033[32mGREEN_OK\033[0m\n"
         .unwrap();
     let run_id = trigger["run_id"].as_str().unwrap().to_string();
 
-    let ws_url = format!("{}/api/v1/ws/runs/{}?token={}", srv.ws_base_url, run_id, token);
+    // Query ?token= is rejected on WebSocket upgrades; must use single-use ?ticket=
+    let legacy_ws_url = format!("{}/api/v1/ws/runs/{}?token={}", srv.ws_base_url, run_id, token);
+    assert!(connect_async(&legacy_ws_url).await.is_err());
+
+    let ticket_body: Value = srv
+        .client
+        .post(format!("{}/api/v1/auth/ws-ticket", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ticket = ticket_body["ticket"].as_str().unwrap();
+    let ws_url = format!("{}/api/v1/ws/runs/{}?ticket={}", srv.ws_base_url, run_id, ticket);
     let (mut ws_stream, _) = connect_async(&ws_url).await.expect("ws connect");
 
     let mut received_lines = Vec::new();
@@ -242,4 +257,75 @@ printf "\033[32mGREEN_OK\033[0m\n"
         }
     }
     assert!(was_killed, "Task should transition to killed after killpg");
+}
+
+#[tokio::test]
+async fn ws_log_stream_preserves_repeated_lines_after_attach() {
+    let srv = TestServer::start().await;
+    let token = srv.setup_admin().await;
+
+    let script = "#!/usr/bin/env bash\necho '----'\necho ''\necho 'REPEAT_MARKER'\nsleep 0.25\necho '----'\necho ''\necho 'REPEAT_MARKER'\n";
+    let saved: Value = srv
+        .client
+        .put(format!("{}/api/v1/scripts/content", srv.base_url))
+        .bearer_auth(&token)
+        .json(&json!({ "path": "repeat_lines.sh", "content": script }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let task_id = saved["task"]["id"].as_str().unwrap();
+
+    let trigger: Value = srv
+        .client
+        .post(format!("{}/api/v1/tasks/{task_id}/run", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let run_id = trigger["run_id"].as_str().unwrap();
+
+    // Wait briefly so the first batch is flushed to disk before subscribing
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let ticket_body: Value = srv
+        .client
+        .post(format!("{}/api/v1/auth/ws-ticket", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ticket = ticket_body["ticket"].as_str().unwrap();
+    let ws_url = format!("{}/api/v1/ws/runs/{run_id}?ticket={ticket}", srv.ws_base_url);
+    let (mut ws_stream, _) = connect_async(&ws_url).await.expect("ws connect");
+
+    let mut lines = Vec::new();
+    while let Ok(Some(Ok(msg))) =
+        tokio::time::timeout(Duration::from_secs(5), ws_stream.next()).await
+    {
+        if let tokio_tungstenite::tungstenite::Message::Text(txt) = msg {
+            let evt: Value = serde_json::from_str(&txt).unwrap();
+            match evt["type"].as_str() {
+                Some("log") => lines.push(evt["line"].as_str().unwrap_or("").to_string()),
+                Some("status") => break,
+                _ => {}
+            }
+        }
+    }
+
+    assert_eq!(lines.iter().filter(|l| l.as_str() == "----").count(), 2, "got: {lines:?}");
+    assert_eq!(lines.iter().filter(|l| l.is_empty()).count(), 2, "got: {lines:?}");
+    assert_eq!(
+        lines.iter().filter(|l| l.as_str() == "REPEAT_MARKER").count(),
+        2,
+        "got: {lines:?}"
+    );
 }

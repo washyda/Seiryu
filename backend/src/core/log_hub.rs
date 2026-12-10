@@ -8,6 +8,8 @@ const CHANNEL_CAPACITY: usize = 512;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LogEvent {
     Log {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
         stream: String,
         line: String,
         ts: String,

@@ -211,13 +211,30 @@ impl AuthService {
     pub fn record_login_failure_with_limit(&self, key: &str, max_attempts: u32) {
         let now = Instant::now();
         let window = Duration::from_secs(LOCKOUT_SECS);
-        if self.rate_limits.len() > 2048 {
+        if self.rate_limits.len() >= 2048 {
             self.rate_limits.retain(|_, v| {
                 v.locked_until.is_some_and(|u| now < u)
                     || now.duration_since(v.window_start) <= window
             });
-            if self.rate_limits.len() > 4096 {
-                self.rate_limits.clear();
+            if self.rate_limits.len() >= 4096 && !self.rate_limits.contains_key(key) {
+                // Evict oldest entries instead of clearing the entire table; evict unlocked entries first
+                // so a burst of distinct spoofed keys cannot wipe actively locked buckets.
+                let mut candidates: Vec<(String, bool, Instant)> = self
+                    .rate_limits
+                    .iter()
+                    .map(|e| {
+                        let is_locked = e.value().locked_until.is_some_and(|u| now < u);
+                        (e.key().clone(), is_locked, e.value().window_start)
+                    })
+                    .collect();
+                let target_len = 3840usize;
+                if candidates.len() > target_len {
+                    let remove_count = candidates.len() - target_len;
+                    candidates.sort_by_key(|(_, is_locked, window_start)| (*is_locked, *window_start));
+                    for (evict_key, _, _) in candidates.into_iter().take(remove_count) {
+                        self.rate_limits.remove(&evict_key);
+                    }
+                }
             }
         }
 
@@ -320,5 +337,27 @@ mod tests {
         ));
         auth.reset_login_failures("127.0.0.1");
         assert!(auth.check_rate_limit("127.0.0.1").is_ok());
+    }
+
+    #[test]
+    fn rate_limit_evicts_oldest_unlocked_without_clearing_locked() {
+        let auth = AuthService::new_with_secret("sec".to_string());
+        for _ in 0..MAX_FAILED_ATTEMPTS {
+            auth.record_login_failure("ip:victim-attacker");
+        }
+        assert!(matches!(
+            auth.check_rate_limit("ip:victim-attacker"),
+            Err(AppError::TooManyRequests(_))
+        ));
+
+        for i in 0..4200 {
+            auth.record_login_failure(&format!("ip:noise-{i}"));
+        }
+
+        assert!(auth.rate_limits.len() <= 4096);
+        assert!(matches!(
+            auth.check_rate_limit("ip:victim-attacker"),
+            Err(AppError::TooManyRequests(_))
+        ));
     }
 }

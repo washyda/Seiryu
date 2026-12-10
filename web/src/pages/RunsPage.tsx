@@ -6,7 +6,7 @@ import {
   ReloadOutlined,
   StopOutlined
 } from '@ant-design/icons';
-import { api } from '../lib/api';
+import { api, ApiError } from '../lib/api';
 import { copyText, formatDuration, formatTime, renderAnsiLine, triggerLabel } from '../lib/ansi';
 import { connectRunLogs } from '../lib/ws';
 import type { TaskRunWithName } from '../lib/types';
@@ -28,6 +28,7 @@ export default function RunsPage() {
   const [lines, setLines] = useState<LineEntry[]>([]);
   const [liveStatus, setLiveStatus] = useState<string>('idle');
   const [autoScroll, setAutoScroll] = useState(true);
+  const [downloading, setDownloading] = useState(false);
   const autoScrollRef = useRef(autoScroll);
   autoScrollRef.current = autoScroll;
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -173,17 +174,21 @@ export default function RunsPage() {
               </Button>
               <Button
                 size="small"
+                loading={downloading}
                 icon={<DownloadOutlined />}
-                onClick={() => {
-                  const blob = new Blob([lines.map((l) => l.raw).join('\n')], {
-                    type: 'text/plain;charset=utf-8'
-                  });
-                  const url = URL.createObjectURL(blob);
-                  const a = document.createElement('a');
-                  a.href = url;
-                  a.download = `${selectedRun.task_name}-${selectedRun.id.slice(0, 10)}.log`;
-                  a.click();
-                  URL.revokeObjectURL(url);
+                onClick={async () => {
+                  if (downloading) return;
+                  setDownloading(true);
+                  try {
+                    await api.downloadRunLog(
+                      selectedRun.id,
+                      `${selectedRun.task_name}-${selectedRun.id.slice(0, 10)}.log`
+                    );
+                  } catch (err) {
+                    message.error(err instanceof ApiError ? err.message : '下载完整日志失败');
+                  } finally {
+                    setDownloading(false);
+                  }
                 }}
               >
                 下载

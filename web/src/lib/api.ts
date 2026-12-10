@@ -130,12 +130,21 @@ export const api = {
       body: JSON.stringify({ new_username, password })
     }),
   twofaStatus: () => request<{ enabled: boolean }>('/auth/2fa/status'),
-  twofaSetup: () => request<{ secret: string; otpauth_uri: string }>('/auth/2fa/setup', { method: 'POST' }),
-  twofaEnable: (code: string) =>
-    request<{ enabled: boolean }>('/auth/2fa/enable', {
+  twofaSetup: (password: string) =>
+    request<{ secret: string; otpauth_uri: string }>('/auth/2fa/setup', {
       method: 'POST',
-      body: JSON.stringify({ code })
+      body: JSON.stringify({ password })
     }),
+  twofaEnable: async (code: string, password: string) => {
+    const res = await request<{ enabled: boolean; token?: string }>('/auth/2fa/enable', {
+      method: 'POST',
+      body: JSON.stringify({ code, password })
+    });
+    if (res.token) {
+      setStoredToken(res.token);
+    }
+    return res;
+  },
   twofaDisable: (password: string) =>
     request<{ enabled: boolean }>('/auth/2fa/disable', {
       method: 'POST',
@@ -218,6 +227,39 @@ export const api = {
     return request<TaskRunWithName[]>(`/runs?${params.toString()}`);
   },
   getRunLog: (runId: string) => request<string>(`/runs/${encodeURIComponent(runId)}/log`),
+  downloadRunLog: async (runId: string, filename: string) => {
+    const headers = new Headers();
+    const token = getStoredToken();
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    const res = await fetch(`/api/v1/runs/${encodeURIComponent(runId)}/log`, { headers });
+    if (res.status === 401) {
+      setStoredToken(null);
+      onUnauthorizedHandler?.();
+    }
+    if (!res.ok) {
+      let code = 'HTTP_ERROR';
+      let msg = `Request failed (${res.status})`;
+      try {
+        const data = await res.json();
+        if (data?.code) code = data.code;
+        if (data?.message) msg = data.message;
+      } catch {
+        // non-json error
+      }
+      throw new ApiError(res.status, code, msg);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
   killRun: (runId: string) =>
     request<{ killed: boolean }>(`/runs/${encodeURIComponent(runId)}/kill`, {
       method: 'POST'

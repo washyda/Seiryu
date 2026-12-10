@@ -17,6 +17,11 @@ pub struct TestServer {
 
 impl TestServer {
     pub async fn start() -> Self {
+        Self::start_with_trusted_proxies("").await
+    }
+
+    #[allow(dead_code)]
+    pub async fn start_with_trusted_proxies(trusted_raw: &str) -> Self {
         let tmp = TempDir::new().expect("tempdir");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr: SocketAddr = listener.local_addr().expect("local_addr");
@@ -30,6 +35,7 @@ impl TestServer {
             notify_internal_token: "test-internal-notify-token".to_string(),
             base_loopback_url: format!("http://127.0.0.1:{}", addr.port()),
             cors_origins: Vec::new(),
+            trusted_proxies: seiryu::config::parse_trusted_proxies(trusted_raw),
         };
 
         let state = AppState::bootstrap(config).await.expect("bootstrap");
@@ -37,7 +43,11 @@ impl TestServer {
         let app = build_app(state.clone());
 
         tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
 
         Self {

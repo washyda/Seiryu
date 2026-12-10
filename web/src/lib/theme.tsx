@@ -3,19 +3,25 @@ import { App as AntdApp, ConfigProvider, theme as antdTheme } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
+export type ListDensity = 'comfortable' | 'compact';
 
 const STORAGE_KEY = 'seiryu_theme';
+const DENSITY_STORAGE_KEY = 'seiryu_list_density';
 
 interface ThemeContextValue {
   mode: ThemeMode;
   isDark: boolean;
   setMode: (mode: ThemeMode) => void;
+  density: ListDensity;
+  setDensity: (density: ListDensity) => void;
 }
 
 const ThemeContext = createContext<ThemeContextValue>({
   mode: 'light',
   isDark: false,
-  setMode: () => {}
+  setMode: () => {},
+  density: 'comfortable',
+  setDensity: () => {}
 });
 
 function readInitialMode(): ThemeMode {
@@ -28,8 +34,19 @@ function readInitialMode(): ThemeMode {
   return 'light';
 }
 
+function readInitialDensity(): ListDensity {
+  try {
+    const saved = localStorage.getItem(DENSITY_STORAGE_KEY);
+    if (saved === 'comfortable' || saved === 'compact') return saved;
+  } catch {
+    // ignore
+  }
+  return 'comfortable';
+}
+
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [mode, setModeState] = useState<ThemeMode>(readInitialMode);
+  const [density, setDensityState] = useState<ListDensity>(readInitialDensity);
   const [systemDark, setSystemDark] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
@@ -54,6 +71,10 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     document.body.style.background = isDark ? '#000000' : '#f5f5f5';
   }, [isDark]);
 
+  useEffect(() => {
+    document.documentElement.dataset.density = density;
+  }, [density]);
+
   const setMode = (next: ThemeMode) => {
     setModeState(next);
     try {
@@ -63,12 +84,25 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const value = useMemo(() => ({ mode, isDark, setMode }), [mode, isDark]);
+  const setDensity = (next: ListDensity) => {
+    setDensityState(next);
+    try {
+      localStorage.setItem(DENSITY_STORAGE_KEY, next);
+    } catch {
+      // ignore
+    }
+  };
+
+  const value = useMemo(
+    () => ({ mode, isDark, setMode, density, setDensity }),
+    [mode, isDark, density]
+  );
 
   return (
     <ThemeContext.Provider value={value}>
       <ConfigProvider
         locale={zhCN}
+        componentSize={density === 'compact' ? 'small' : 'middle'}
         theme={{
           algorithm: isDark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
           token: {

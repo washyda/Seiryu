@@ -182,9 +182,15 @@ pub async fn save_script(
 
     let task: Option<Task> = match existing {
         Some(old) => {
-            let name = metadata.name.clone().unwrap_or(old.name);
-            let cron_expr = metadata.cron.clone().or(old.cron_expr);
-            let timeout_secs = metadata.timeout_secs.unwrap_or(old.timeout_secs);
+            let (name, cron_expr, timeout_secs) = if old.cron_locked != 0 {
+                (old.name, old.cron_expr, old.timeout_secs)
+            } else {
+                (
+                    metadata.name.clone().unwrap_or(old.name),
+                    metadata.cron.clone().or(old.cron_expr),
+                    metadata.timeout_secs.unwrap_or(old.timeout_secs),
+                )
+            };
 
             sqlx::query(
                 "UPDATE tasks SET name = ?, runtime = ?, cron_expr = ?, timeout_secs = ?, updated_at = ? WHERE id = ?",

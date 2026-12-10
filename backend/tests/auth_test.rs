@@ -53,7 +53,15 @@ async fn auth_setup_login_password_change_and_rate_limit() {
         .unwrap();
     assert_eq!(status2["initialized"], true);
 
-    // 6. /auth/me works with valid token
+    // 6. /auth/me works with Bearer token and rejects URL query ?token=
+    let query_tok = srv
+        .client
+        .get(format!("{}/api/v1/auth/me?token={}", srv.base_url, token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(query_tok.status(), 401);
+
     let me: Value = srv
         .client
         .get(format!("{}/api/v1/auth/me", srv.base_url))
@@ -161,12 +169,13 @@ async fn auth_setup_login_password_change_and_rate_limit() {
         .unwrap();
     assert_eq!(ok_login.status(), 200);
 
-    // 9. Repeated wrong logins trigger 429 rate limit
-    for _ in 0..8 {
+    // 9. Repeated wrong logins trigger 429 rate limit even when spoofing forwarded headers from an untrusted peer
+    for i in 0..8 {
         let _ = srv
             .client
             .post(format!("{}/api/v1/auth/login", srv.base_url))
-            .header("x-real-ip", "10.0.0.99")
+            .header("x-forwarded-for", format!("198.51.100.{i}"))
+            .header("x-real-ip", format!("10.0.0.{i}"))
             .json(&json!({ "username": "admin", "password": "wrongpassword" }))
             .send()
             .await
@@ -175,10 +184,62 @@ async fn auth_setup_login_password_change_and_rate_limit() {
     let limited = srv
         .client
         .post(format!("{}/api/v1/auth/login", srv.base_url))
-        .header("x-real-ip", "10.0.0.99")
+        .header("x-forwarded-for", "198.51.100.250")
+        .header("x-real-ip", "10.0.0.250")
         .json(&json!({ "username": "admin", "password": "newPassword456!" }))
         .send()
         .await
         .unwrap();
     assert_eq!(limited.status(), 429);
+}
+
+#[tokio::test]
+async fn trusted_proxy_extracts_rightmost_untrusted_xff() {
+    let srv = TestServer::start_with_trusted_proxies("127.0.0.1/8, 10.0.0.0/8").await;
+    let token = srv.setup_admin().await;
+
+    for i in 0..8 {
+        let _ = srv
+            .client
+            .post(format!("{}/api/v1/auth/login", srv.base_url))
+            .header("x-forwarded-for", format!("1.2.3.{i}, 203.0.113.77, 10.0.0.5"))
+            .json(&json!({ "username": "admin", "password": "wrongpassword" }))
+            .send()
+            .await
+            .unwrap();
+    }
+
+    // Same real client IP behind trusted proxies is blocked even with a brand new spoofed prefix
+    let blocked = srv
+        .client
+        .post(format!("{}/api/v1/auth/login", srv.base_url))
+        .header("x-forwarded-for", "9.9.9.9, 203.0.113.77, 10.0.0.6")
+        .json(&json!({ "username": "admin", "password": "password123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), 429);
+
+    // Distinct real client IP is unaffected
+    let other_client = srv
+        .client
+        .post(format!("{}/api/v1/auth/login", srv.base_url))
+        .header("x-forwarded-for", "203.0.113.88")
+        .json(&json!({ "username": "admin", "password": "password123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_client.status(), 200);
+
+    let logs: Vec<Value> = srv
+        .client
+        .get(format!("{}/api/v1/system/login-logs", srv.base_url))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(logs.iter().any(|l| l["status"] == "rate_limited" && l["ip"] == "203.0.113.77"));
 }

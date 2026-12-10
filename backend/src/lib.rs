@@ -9,6 +9,7 @@ pub mod models;
 use std::sync::Arc;
 
 use axum::Router;
+use dashmap::DashMap;
 use sqlx::SqlitePool;
 use tokio_util::sync::CancellationToken;
 
@@ -28,6 +29,7 @@ pub struct AppState {
     pub log_hub: Arc<LogHub>,
     pub runner: Arc<TaskRunner>,
     pub scheduler: Arc<CronScheduler>,
+    pub active_subs: Arc<DashMap<String, ()>>,
     pub gc: Arc<GcService>,
     pub shutdown: CancellationToken,
 }
@@ -49,10 +51,12 @@ impl AppState {
             Arc::clone(&config),
             Arc::clone(&log_hub),
         ));
+        let active_subs = Arc::new(DashMap::new());
         let scheduler = Arc::new(CronScheduler::new(
             pool.clone(),
             Arc::clone(&config),
             Arc::clone(&runner),
+            Arc::clone(&active_subs),
             shutdown.clone(),
         ));
         let gc = Arc::new(GcService::new(pool.clone(), Arc::clone(&config)));
@@ -64,6 +68,7 @@ impl AppState {
             log_hub,
             runner,
             scheduler,
+            active_subs,
             gc,
             shutdown,
         })

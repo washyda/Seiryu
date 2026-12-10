@@ -11,6 +11,8 @@ pub struct Task {
     pub enabled: i64,
     pub pinned: i64,
     pub labels: String,
+    pub subscription_id: Option<String>,
+    pub cron_locked: i64,
     pub timeout_secs: i64,
     pub precache_status: String,
     pub precache_error: Option<String>,

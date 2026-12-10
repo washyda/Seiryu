@@ -1,12 +1,15 @@
+use std::net::{IpAddr, SocketAddr};
+
 use axum::{
     Extension, Json,
-    extract::State,
+    extract::{ConnectInfo, State},
     http::HeaderMap,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
+use crate::config::{IpNet, canonicalize_ip, is_trusted_proxy};
 use crate::core::auth::{AuthService, Claims};
 use crate::core::totp;
 use crate::error::{AppError, AppResult};
@@ -40,10 +43,11 @@ pub struct ChangeUsernameRequest {
 #[derive(Deserialize)]
 pub struct TwoFaVerifyRequest {
     pub code: String,
+    pub password: String,
 }
 
 #[derive(Deserialize)]
-pub struct TwoFaDisableRequest {
+pub struct TwoFaPasswordRequest {
     pub password: String,
 }
 
@@ -76,6 +80,7 @@ pub async fn status(State(state): State<AppState>) -> AppResult<Json<AuthStatusR
 
 pub async fn setup(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<SetupRequest>,
 ) -> AppResult<Json<AuthResponse>> {
@@ -112,7 +117,8 @@ pub async fn setup(
     .await?;
     tx.commit().await?;
 
-    record_login_log(&state, username, &headers, "success").await;
+    let client_ip = extract_client_ip(&headers, peer.ip(), &state.config.trusted_proxies);
+    record_login_log(&state, username, &client_ip, &headers, "success").await;
     let token = state.auth.issue_token(&id, username)?;
     Ok(Json(AuthResponse {
         token,
@@ -125,17 +131,19 @@ pub async fn setup(
 
 pub async fn login(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> AppResult<Json<AuthResponse>> {
-    let ip_key = format!("ip:{}", extract_client_ip(&headers));
-    let client_key = extract_client_key(&headers, &req.username);
+    let client_ip = extract_client_ip(&headers, peer.ip(), &state.config.trusted_proxies);
+    let ip_key = format!("ip:{client_ip}");
+    let client_key = format!("{client_ip}:{}", req.username.trim());
     if let Err(e) = state
         .auth
         .check_rate_limit(&ip_key)
         .and_then(|_| state.auth.check_rate_limit(&client_key))
     {
-        record_login_log(&state, req.username.trim(), &headers, "rate_limited").await;
+        record_login_log(&state, req.username.trim(), &client_ip, &headers, "rate_limited").await;
         return Err(e);
     }
 
@@ -147,39 +155,56 @@ pub async fn login(
     let Some(user) = user else {
         state.auth.record_login_failure(&client_key);
         state.auth.record_login_failure_with_limit(&ip_key, 20);
-        record_login_log(&state, req.username.trim(), &headers, "failed").await;
+        record_login_log(&state, req.username.trim(), &client_ip, &headers, "failed").await;
         return Err(AppError::Unauthorized("用户名或密码错误".to_string()));
     };
 
     if !AuthService::verify_password(&req.password, &user.password_hash) {
         state.auth.record_login_failure(&client_key);
         state.auth.record_login_failure_with_limit(&ip_key, 20);
-        record_login_log(&state, &user.username, &headers, "failed").await;
+        record_login_log(&state, &user.username, &client_ip, &headers, "failed").await;
         return Err(AppError::Unauthorized(
             "用户名或密码错误".to_string(),
         ));
     }
 
-    // Check 2FA (TOTP) if enabled
+    // Check 2FA (TOTP) if enabled, atomically advancing `totp_last_step` to block code replay
     if let Some(secret) = get_enabled_totp_secret(&state).await? {
+        let Some(code) = req.totp_code.as_deref().filter(|s| !s.is_empty()) else {
+            return Err(AppError::Unauthorized("TOTP_REQUIRED".to_string()));
+        };
         let now_unix = Utc::now().timestamp().max(0) as u64;
-        match req.totp_code.as_deref() {
-            None | Some("") => {
-                return Err(AppError::Unauthorized("TOTP_REQUIRED".to_string()));
-            }
-            Some(code) if !totp::verify_totp_code(&secret, code, now_unix) => {
-                state.auth.record_login_failure(&client_key);
-                state.auth.record_login_failure_with_limit(&ip_key, 20);
-                record_login_log(&state, &user.username, &headers, "failed").await;
-                return Err(AppError::Unauthorized("两步验证码错误或已过期".to_string()));
-            }
-            _ => {}
-        }
+        let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let last_step: Option<u64> = sqlx::query_scalar::<_, String>(
+            "SELECT value FROM settings WHERE key = 'totp_last_step'",
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .and_then(|v| v.parse::<u64>().ok());
+
+        let Some(matched_step) = totp::verify_totp_step(&secret, code, now_unix, last_step) else {
+            drop(tx);
+            state.auth.record_login_failure(&client_key);
+            state.auth.record_login_failure_with_limit(&ip_key, 20);
+            record_login_log(&state, &user.username, &client_ip, &headers, "failed").await;
+            return Err(AppError::Unauthorized("两步验证码错误或已过期".to_string()));
+        };
+
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO settings (key, value, updated_at) VALUES ('totp_last_step', ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .bind(matched_step.to_string())
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
     }
 
     state.auth.reset_login_failures(&client_key);
     state.auth.reset_login_failures(&ip_key);
-    record_login_log(&state, &user.username, &headers, "success").await;
+    record_login_log(&state, &user.username, &client_ip, &headers, "success").await;
     let token = state.auth.issue_token(&user.id, &user.username)?;
 
     Ok(Json(AuthResponse {
@@ -281,10 +306,28 @@ pub async fn twofa_status(State(state): State<AppState>) -> AppResult<Json<serde
     Ok(Json(serde_json::json!({ "enabled": enabled })))
 }
 
+async fn verify_current_user_password(
+    state: &AppState,
+    user_id: &str,
+    password: &str,
+) -> AppResult<User> {
+    let user: User = sqlx::query_as("SELECT * FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+    if !AuthService::verify_password(password, &user.password_hash) {
+        return Err(AppError::BadRequest("当前密码不正确".to_string()));
+    }
+    Ok(user)
+}
+
 pub async fn twofa_setup(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
+    Json(req): Json<TwoFaPasswordRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let user = verify_current_user_password(&state, &claims.sub, &req.password).await?;
     let secret = totp::generate_totp_secret();
     let now = Utc::now().to_rfc3339();
     sqlx::query(
@@ -296,7 +339,7 @@ pub async fn twofa_setup(
     .execute(&state.pool)
     .await?;
 
-    let uri = totp::build_otpauth_uri(&claims.username, &secret);
+    let uri = totp::build_otpauth_uri(&user.username, &secret);
     Ok(Json(serde_json::json!({
         "secret": secret,
         "otpauth_uri": uri,
@@ -305,8 +348,11 @@ pub async fn twofa_setup(
 
 pub async fn twofa_enable(
     State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
     Json(req): Json<TwoFaVerifyRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let user = verify_current_user_password(&state, &claims.sub, &req.password).await?;
+
     let secret: String = sqlx::query_scalar::<_, String>(
         "SELECT value FROM settings WHERE key = 'totp_pending_secret'",
     )
@@ -315,44 +361,52 @@ pub async fn twofa_enable(
     .ok_or_else(|| AppError::BadRequest("请先生成两步验证密钥".to_string()))?;
 
     let now_unix = Utc::now().timestamp().max(0) as u64;
-    if !totp::verify_totp_code(&secret, &req.code, now_unix) {
+    let Some(matched_step) = totp::verify_totp_step(&secret, &req.code, now_unix, None) else {
         return Err(AppError::BadRequest("6 位验证码校验失败，请重试".to_string()));
-    }
+    };
 
     let now = Utc::now().to_rfc3339();
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
         "INSERT INTO settings (key, value, updated_at) VALUES ('totp_secret', ?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
     )
     .bind(&secret)
     .bind(&now)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await?;
-    let _ = sqlx::query("DELETE FROM settings WHERE key = 'totp_pending_secret'")
-        .execute(&state.pool)
-        .await;
+    sqlx::query(
+        "INSERT INTO settings (key, value, updated_at) VALUES ('totp_last_step', ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+    )
+    .bind(matched_step.to_string())
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM settings WHERE key = 'totp_pending_secret'")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
 
-    Ok(Json(serde_json::json!({ "enabled": true })))
+    // Revoke previously issued sessions and return a fresh JWT for the current caller
+    state.auth.bump_token_version(&state.pool).await?;
+    let new_token = state.auth.issue_token(&user.id, &user.username)?;
+
+    Ok(Json(serde_json::json!({ "enabled": true, "token": new_token })))
 }
 
 pub async fn twofa_disable(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
-    Json(req): Json<TwoFaDisableRequest>,
+    Json(req): Json<TwoFaPasswordRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let user: User = sqlx::query_as("SELECT * FROM users WHERE id = ?")
-        .bind(&claims.sub)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or_else(|| AppError::NotFound("User not found".to_string()))?;
+    verify_current_user_password(&state, &claims.sub, &req.password).await?;
 
-    if !AuthService::verify_password(&req.password, &user.password_hash) {
-        return Err(AppError::BadRequest("当前密码不正确".to_string()));
-    }
-
-    sqlx::query("DELETE FROM settings WHERE key IN ('totp_secret', 'totp_pending_secret')")
-        .execute(&state.pool)
-        .await?;
+    sqlx::query(
+        "DELETE FROM settings WHERE key IN ('totp_secret', 'totp_pending_secret', 'totp_last_step')",
+    )
+    .execute(&state.pool)
+    .await?;
 
     Ok(Json(serde_json::json!({ "enabled": false })))
 }
@@ -365,23 +419,47 @@ async fn get_enabled_totp_secret(state: &AppState) -> AppResult<Option<String>> 
     Ok(val.filter(|s| !s.trim().is_empty()))
 }
 
-fn extract_client_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
+fn extract_client_ip(headers: &HeaderMap, raw_peer: IpAddr, trusted_proxies: &[IpNet]) -> String {
+    let peer = canonicalize_ip(raw_peer);
+    if !is_trusted_proxy(peer, trusted_proxies) {
+        return peer.to_string();
+    }
+
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        let mut last_trusted: Option<IpAddr> = None;
+        for part in xff.rsplit(',') {
+            let Ok(parsed) = part.trim().parse::<IpAddr>() else {
+                break;
+            };
+            let candidate = canonicalize_ip(parsed);
+            if !is_trusted_proxy(candidate, trusted_proxies) {
+                return candidate.to_string();
+            }
+            last_trusted = Some(candidate);
+        }
+        if let Some(trusted_ip) = last_trusted {
+            return trusted_ip.to_string();
+        }
+    }
+
+    if let Some(real_ip) = headers
+        .get("x-real-ip")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .or_else(|| headers.get("x-real-ip").and_then(|v| v.to_str().ok()))
-        .unwrap_or("127.0.0.1")
-        .trim()
-        .to_string()
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+    {
+        return canonicalize_ip(real_ip).to_string();
+    }
+
+    peer.to_string()
 }
 
-fn extract_client_key(headers: &HeaderMap, username: &str) -> String {
-    format!("{}:{}", extract_client_ip(headers), username.trim())
-}
-
-async fn record_login_log(state: &AppState, username: &str, headers: &HeaderMap, status: &str) {
-    let ip = extract_client_ip(headers);
+async fn record_login_log(
+    state: &AppState,
+    username: &str,
+    ip: &str,
+    headers: &HeaderMap,
+    status: &str,
+) {
     let ua = headers
         .get("user-agent")
         .and_then(|v| v.to_str().ok())
@@ -396,7 +474,7 @@ async fn record_login_log(state: &AppState, username: &str, headers: &HeaderMap,
     )
     .bind(&id)
     .bind(username)
-    .bind(&ip)
+    .bind(ip)
     .bind(&ua)
     .bind(status)
     .bind(&now)

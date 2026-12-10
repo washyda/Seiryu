@@ -14,6 +14,7 @@ import {
   List,
   Modal,
   Popconfirm,
+  QRCode,
   Radio,
   Row,
   Select,
@@ -29,6 +30,7 @@ import {
   DesktopOutlined,
   DownloadOutlined,
   EditOutlined,
+  MinusCircleOutlined,
   MoonOutlined,
   PlusOutlined,
   SafetyOutlined,
@@ -37,7 +39,7 @@ import {
 } from '@ant-design/icons';
 import { api, ApiError } from '../lib/api';
 import { copyText, formatBytes, formatTime } from '../lib/ansi';
-import { useAppTheme, type ThemeMode } from '../lib/theme';
+import { useAppTheme, type ListDensity, type ThemeMode } from '../lib/theme';
 import type {
   ApiApp,
   AuthResponse,
@@ -133,7 +135,8 @@ const SCOPE_OPTIONS = [
   { value: 'system', label: '系统设置' }
 ];
 
-const NGINX_SNIPPET = `location /api/v1/ws/ {
+const NGINX_SNIPPET = `# 在 Seiryu 容器/进程中配置 SEIRYU_TRUSTED_PROXIES=127.0.0.1/8,::1 以安全识别真实客户端 IP
+location /api/v1/ws/ {
     proxy_pass http://127.0.0.1:5700;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
@@ -153,7 +156,7 @@ location / {
 
 export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps) {
   const { message } = AntdApp.useApp();
-  const { mode, setMode } = useAppTheme();
+  const { mode, setMode, density, setDensity } = useAppTheme();
 
   const [sysInfo, setSysInfo] = useState<SystemInfoResponse | null>(null);
   const [channels, setChannels] = useState<NotificationChannelView[]>([]);
@@ -161,17 +164,18 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
   const [loginLogs, setLoginLogs] = useState<LoginLog[]>([]);
   const [twofaEnabled, setTwofaEnabled] = useState(false);
   const [twofaSetup, setTwofaSetup] = useState<{ secret: string; otpauth_uri: string } | null>(null);
+  const [twofaSetupPw, setTwofaSetupPw] = useState('');
   const [twofaCode, setTwofaCode] = useState('');
   const [twofaDisablePw, setTwofaDisablePw] = useState('');
 
   // App modal
   const [appModalOpen, setAppModalOpen] = useState(false);
+  const [editingAppId, setEditingAppId] = useState<string | null>(null);
   const [revealedToken, setRevealedToken] = useState<{ name: string; token: string } | null>(null);
   const [appForm] = Form.useForm();
 
   // Notify form
   const [editingChId, setEditingChId] = useState<string | null>(null);
-  const [editingWebhookHeaders, setEditingWebhookHeaders] = useState<Record<string, string>>({});
   const [testingId, setTestingId] = useState<string | null>(null);
   const [notifyForm] = Form.useForm();
   const notifyKind = Form.useWatch('kind', notifyForm) || 'smtp';
@@ -198,6 +202,9 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
       setApps(appList);
       setLoginLogs(logs);
       setTwofaEnabled(tfa.enabled);
+      if (st.list_density === 'comfortable' || st.list_density === 'compact') {
+        setDensity(st.list_density as ListDensity);
+      }
       userForm.setFieldsValue({ new_username: user.username });
       otherForm.setFieldsValue({
         log_retention_days: Number(st.log_retention_days ?? 30),
@@ -218,7 +225,6 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
 
   const resetNotifyForm = () => {
     setEditingChId(null);
-    setEditingWebhookHeaders({});
     notifyForm.setFieldsValue({
       preset: 'smtp',
       kind: 'smtp',
@@ -235,6 +241,7 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
       to: '',
       url: '',
       method: 'POST',
+      header_rows: [],
       body_template: ''
     });
   };
@@ -273,7 +280,7 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
       });
     } else {
       const cfg = ch.config as WebhookConfig;
-      setEditingWebhookHeaders(cfg.headers || {});
+      const headerRows = Object.entries(cfg.headers || {}).map(([key, value]) => ({ key, value }));
       notifyForm.setFieldsValue({
         preset: 'webhook',
         kind: 'webhook',
@@ -283,6 +290,7 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
         on_success: ch.on_success,
         url: cfg.url,
         method: cfg.method || 'POST',
+        header_rows: headerRows,
         body_template: cfg.body_template || ''
       });
     }
@@ -307,7 +315,11 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
         : {
             url: v.url.trim(),
             method: v.method || 'POST',
-            headers: editingChId ? editingWebhookHeaders : {},
+            headers: Object.fromEntries(
+              ((v.header_rows as Array<{ key?: string; value?: string }>) || [])
+                .map((row) => [row?.key?.trim() || '', row?.value ?? ''])
+                .filter(([k]) => Boolean(k))
+            ),
             body_template: v.body_template?.trim() || null
           };
 
@@ -345,6 +357,31 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
     } catch {
       // ignore
     }
+  };
+
+  const handleDensityChange = async (next: ListDensity) => {
+    setDensity(next);
+    try {
+      await api.updateSettings({ list_density: next });
+    } catch {
+      // ignore
+    }
+  };
+
+  const openEditAppModal = (app: ApiApp) => {
+    setEditingAppId(app.id);
+    const parsedScopes =
+      !app.scopes || app.scopes.trim().toLowerCase() === 'all'
+        ? SCOPE_OPTIONS.map((o) => o.value)
+        : app.scopes
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+    appForm.setFieldsValue({
+      name: app.name,
+      scopes: parsedScopes
+    });
+    setAppModalOpen(true);
   };
 
   const handleExportBackup = async () => {
@@ -491,9 +528,12 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                           </Space>
                         ) : twofaSetup ? (
                           <Space direction="vertical" style={{ width: '100%' }} size={12}>
+                            <div style={{ display: 'flex', justifyContent: 'center', padding: '4px 0' }}>
+                              <QRCode value={twofaSetup.otpauth_uri} size={160} />
+                            </div>
                             <div>
                               <div style={{ fontSize: 12, marginBottom: 4, opacity: 0.7 }}>
-                                验证器密钥（Google / Microsoft Authenticator）
+                                使用验证器扫码或手动输入密钥（Google / Microsoft Authenticator）
                               </div>
                               <Space.Compact style={{ width: '100%' }}>
                                 <Input readOnly value={twofaSetup.secret} className="ql-mono" />
@@ -509,6 +549,11 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                                 </Button>
                               </Space.Compact>
                             </div>
+                            <Input.Password
+                              placeholder="当前登录密码"
+                              value={twofaSetupPw}
+                              onChange={(e) => setTwofaSetupPw(e.target.value)}
+                            />
                             <Space.Compact style={{ width: '100%' }}>
                               <Input
                                 maxLength={6}
@@ -520,12 +565,17 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                               <Button
                                 type="primary"
                                 onClick={async () => {
+                                  if (!twofaSetupPw) {
+                                    message.warning('请输入当前登录密码');
+                                    return;
+                                  }
                                   try {
-                                    await api.twofaEnable(twofaCode.trim());
+                                    await api.twofaEnable(twofaCode.trim(), twofaSetupPw);
                                     setTwofaEnabled(true);
                                     setTwofaSetup(null);
+                                    setTwofaSetupPw('');
                                     setTwofaCode('');
-                                    message.success('已开启两步验证');
+                                    message.success('已开启两步验证，其他旧会话已失效');
                                   } catch (err) {
                                     message.error(err instanceof ApiError ? err.message : '验证失败');
                                   }
@@ -534,15 +584,39 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                                 确认激活
                               </Button>
                             </Space.Compact>
+                            <Button
+                              size="small"
+                              onClick={() => {
+                                setTwofaSetup(null);
+                                setTwofaCode('');
+                              }}
+                            >
+                              取消
+                            </Button>
                           </Space>
                         ) : (
-                          <Button
-                            onClick={async () => {
-                              setTwofaSetup(await api.twofaSetup());
-                            }}
-                          >
-                            开启两步验证
-                          </Button>
+                          <Space direction="vertical" style={{ width: '100%' }}>
+                            <Input.Password
+                              placeholder="输入当前密码以开启两步验证"
+                              value={twofaSetupPw}
+                              onChange={(e) => setTwofaSetupPw(e.target.value)}
+                            />
+                            <Button
+                              onClick={async () => {
+                                if (!twofaSetupPw) {
+                                  message.warning('请先输入当前密码');
+                                  return;
+                                }
+                                try {
+                                  setTwofaSetup(await api.twofaSetup(twofaSetupPw));
+                                } catch (err) {
+                                  message.error(err instanceof ApiError ? err.message : '生成密钥失败');
+                                }
+                              }}
+                            >
+                              开启两步验证
+                            </Button>
+                          </Space>
                         )}
                       </Card>
                     </Col>
@@ -559,6 +633,7 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                         type="primary"
                         icon={<PlusOutlined />}
                         onClick={() => {
+                          setEditingAppId(null);
                           appForm.resetFields();
                           appForm.setFieldsValue({
                             scopes: SCOPE_OPTIONS.map((o) => o.value)
@@ -631,9 +706,16 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                         },
                         {
                           title: '操作',
-                          width: 140,
+                          width: 180,
                           render: (_: unknown, app: ApiApp) => (
                             <Space size={4}>
+                              <Button
+                                type="link"
+                                size="small"
+                                onClick={() => openEditAppModal(app)}
+                              >
+                                编辑
+                              </Button>
                               <Popconfirm
                                 title="确认重置密钥？旧密钥将立即失效。"
                                 onConfirm={async () => {
@@ -777,6 +859,41 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                                 </Form.Item>
                               </Col>
                             </Row>
+                            <Form.Item label="自定义请求头 (Headers)">
+                              <Form.List name="header_rows">
+                                {(fields, { add, remove }) => (
+                                  <Space direction="vertical" style={{ width: '100%' }} size={8}>
+                                    {fields.map(({ key, name, ...restField }) => (
+                                      <Space key={key} style={{ display: 'flex' }} align="baseline">
+                                        <Form.Item
+                                          {...restField}
+                                          name={[name, 'key']}
+                                          style={{ marginBottom: 0, flex: 1 }}
+                                        >
+                                          <Input className="ql-mono" placeholder="Header 名称，如 Authorization" />
+                                        </Form.Item>
+                                        <Form.Item
+                                          {...restField}
+                                          name={[name, 'value']}
+                                          style={{ marginBottom: 0, flex: 1 }}
+                                        >
+                                          <Input className="ql-mono" placeholder="Header 值" />
+                                        </Form.Item>
+                                        <MinusCircleOutlined onClick={() => remove(name)} />
+                                      </Space>
+                                    ))}
+                                    <Button
+                                      type="dashed"
+                                      size="small"
+                                      onClick={() => add({ key: '', value: '' })}
+                                      icon={<PlusOutlined />}
+                                    >
+                                      添加请求头
+                                    </Button>
+                                  </Space>
+                                )}
+                              </Form.List>
+                            </Form.Item>
                             <Form.Item name="body_template" label="Body 模板（支持 {{title}} / {{content}}）">
                               <Input.TextArea rows={3} className="ql-mono" />
                             </Form.Item>
@@ -942,7 +1059,8 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                             default_timeout_secs: Number(v.default_timeout_secs),
                             default_env_delimiter: v.default_env_delimiter,
                             npm_registry: v.npm_registry || '',
-                            theme: mode
+                            theme: mode,
+                            list_density: density
                           });
                           message.success('设置已保存');
                         } catch (err) {
@@ -966,6 +1084,18 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
                           <Radio.Button value="system">
                             <DesktopOutlined /> 跟随系统
                           </Radio.Button>
+                        </Radio.Group>
+                      </Form.Item>
+
+                      <Form.Item label="列表密度">
+                        <Radio.Group
+                          value={density}
+                          onChange={(e) => handleDensityChange(e.target.value as ListDensity)}
+                          optionType="button"
+                          buttonStyle="solid"
+                        >
+                          <Radio.Button value="comfortable">舒适</Radio.Button>
+                          <Radio.Button value="compact">紧凑</Radio.Button>
                         </Radio.Group>
                       </Form.Item>
 
@@ -1102,21 +1232,36 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
       </div>
 
       <Modal
-        title="创建应用"
+        title={editingAppId ? '编辑应用' : '创建应用'}
         open={appModalOpen}
-        onCancel={() => setAppModalOpen(false)}
+        onCancel={() => {
+          setAppModalOpen(false);
+          setEditingAppId(null);
+        }}
         onOk={async () => {
           const v = await appForm.validateFields();
           try {
             const scopes =
               !v.scopes || v.scopes.length === SCOPE_OPTIONS.length ? 'all' : v.scopes.join(',');
-            const res = await api.createApp(v.name.trim(), scopes);
+            if (editingAppId) {
+              await api.updateApp(editingAppId, { name: v.name.trim(), scopes });
+              message.success('应用已更新');
+            } else {
+              const res = await api.createApp(v.name.trim(), scopes);
+              setRevealedToken({ name: res.app.name, token: res.api_token });
+              message.success('应用已创建');
+            }
             setAppModalOpen(false);
-            setRevealedToken({ name: res.app.name, token: res.api_token });
+            setEditingAppId(null);
             setApps(await api.listApps());
-            message.success('应用已创建');
           } catch (err) {
-            message.error(err instanceof ApiError ? err.message : '创建应用失败');
+            message.error(
+              err instanceof ApiError
+                ? err.message
+                : editingAppId
+                  ? '更新应用失败'
+                  : '创建应用失败'
+            );
           }
         }}
         destroyOnClose
@@ -1125,7 +1270,7 @@ export default function SettingsPage({ user, onUserUpdated }: SettingsPageProps)
           <Form.Item name="name" label="名称" rules={[{ required: true, message: '请输入应用名称' }]}>
             <Input placeholder="例如 HomeAssistant" />
           </Form.Item>
-          <Form.Item name="scopes" label="权限">
+          <Form.Item name="scopes" label="权限" rules={[{ required: true, message: '请至少选择一项权限' }]}>
             <Checkbox.Group options={SCOPE_OPTIONS} />
           </Form.Item>
         </Form>

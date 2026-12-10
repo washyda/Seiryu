@@ -1,6 +1,12 @@
 target/
+**/target/
+backend/target/
 web/node_modules/
+web/dist/
 data/
 cache/
 .git/
 *.log
+*.db
+*.db-wal
+*.db-shm

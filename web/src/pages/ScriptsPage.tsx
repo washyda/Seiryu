@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   App as AntdApp,
   Button,
@@ -23,13 +23,14 @@ import {
   SyncOutlined
 } from '@ant-design/icons';
 import { api, ApiError } from '../lib/api';
-import type { ScriptEntry, ScriptMetadata, TaskView } from '../lib/types';
+import type { ScriptEntry, ScriptMetadata, Task } from '../lib/types';
 import CodeEditor from '../components/CodeEditor';
 import { statusTag } from '../components/LogDrawer';
 
 interface ScriptsPageProps {
   initialPath?: string | null;
   onOpenLog: (runId: string, title: string) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 const TEMPLATES: Record<'ts' | 'js' | 'sh', string> = {
@@ -101,7 +102,11 @@ function buildDirectoryTree(entries: ScriptEntry[]): DataNode[] {
   return toDataNodes(root);
 }
 
-export default function ScriptsPage({ initialPath = null, onOpenLog }: ScriptsPageProps) {
+export default function ScriptsPage({
+  initialPath = null,
+  onOpenLog,
+  onDirtyChange
+}: ScriptsPageProps) {
   const { message, modal } = AntdApp.useApp();
   const [scripts, setScripts] = useState<ScriptEntry[]>([]);
   const [search, setSearch] = useState('');
@@ -112,9 +117,10 @@ export default function ScriptsPage({ initialPath = null, onOpenLog }: ScriptsPa
     cron: null,
     timeout_secs: null
   });
-  const [linkedTask, setLinkedTask] = useState<TaskView | null>(null);
+  const [linkedTask, setLinkedTask] = useState<Task | null>(null);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
+  const reqIdRef = useRef(0);
 
   const [newOpen, setNewOpen] = useState(false);
   const [newPath, setNewPath] = useState('daily/checkin.ts');
@@ -130,17 +136,40 @@ export default function ScriptsPage({ initialPath = null, onOpenLog }: ScriptsPa
   };
 
   const openScript = async (path: string) => {
+    const reqId = ++reqIdRef.current;
     try {
       const res = await api.getScriptContent(path);
+      if (reqId !== reqIdRef.current) return;
       setCurrentPath(res.path);
       setContent(res.content);
       setMetadata(res.metadata);
       setLinkedTask(res.task);
       setDirty(false);
     } catch (err) {
+      if (reqId !== reqIdRef.current) return;
       message.error(err instanceof ApiError ? err.message : '读取脚本失败');
     }
   };
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [dirty]);
 
   useEffect(() => {
     refreshList().then((list) => {
@@ -229,6 +258,7 @@ export default function ScriptsPage({ initialPath = null, onOpenLog }: ScriptsPa
     }
     const ext = clean.split('.').pop()?.toLowerCase() as 'ts' | 'js' | 'sh' | undefined;
     const initial = TEMPLATES[ext && ext in TEMPLATES ? ext : newLang];
+    reqIdRef.current += 1;
     setNewOpen(false);
     setCurrentPath(clean);
     setContent(initial);
@@ -264,6 +294,7 @@ export default function ScriptsPage({ initialPath = null, onOpenLog }: ScriptsPa
     if (!currentPath) return;
     try {
       await api.deleteScript(currentPath);
+      reqIdRef.current += 1;
       setCurrentPath('');
       setContent('');
       setLinkedTask(null);
@@ -288,9 +319,11 @@ export default function ScriptsPage({ initialPath = null, onOpenLog }: ScriptsPa
           <Button
             icon={<PlusOutlined />}
             onClick={() => {
-              setNewLang('ts');
-              setNewPath('daily/checkin.ts');
-              setNewOpen(true);
+              confirmDiscard(() => {
+                setNewLang('ts');
+                setNewPath('daily/checkin.ts');
+                setNewOpen(true);
+              });
             }}
           >
             新建
@@ -300,8 +333,10 @@ export default function ScriptsPage({ initialPath = null, onOpenLog }: ScriptsPa
               <Button
                 icon={<EditOutlined />}
                 onClick={() => {
-                  setRenameTarget(currentPath);
-                  setRenameOpen(true);
+                  confirmDiscard(() => {
+                    setRenameTarget(currentPath);
+                    setRenameOpen(true);
+                  });
                 }}
               >
                 重命名

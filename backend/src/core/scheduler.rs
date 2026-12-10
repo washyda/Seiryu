@@ -11,6 +11,7 @@ use crate::api::subscriptions::execute_subscription_sync;
 use crate::config::AppConfig;
 use crate::core::parser::next_run_after;
 use crate::core::runner::TaskRunner;
+use crate::error::AppError;
 use crate::models::{Subscription, Task};
 
 enum ScheduledJob {
@@ -32,13 +33,14 @@ impl CronScheduler {
         pool: SqlitePool,
         config: Arc<AppConfig>,
         runner: Arc<TaskRunner>,
+        active_subs: Arc<DashMap<String, ()>>,
         shutdown: CancellationToken,
     ) -> Self {
         Self {
             pool,
             config,
             runner,
-            active_subs: Arc::new(DashMap::new()),
+            active_subs,
             reload_notify: Arc::new(Notify::new()),
             shutdown,
         }
@@ -119,23 +121,29 @@ impl CronScheduler {
                                 });
                             }
                             ScheduledJob::Subscription(sub) => {
-                                if self.active_subs.insert(sub.id.clone(), ()).is_some() {
+                                if self.active_subs.contains_key(&sub.id) {
                                     tracing::warn!(sub = %sub.name, "Skipping scheduled subscription sync because previous sync is still running");
                                     continue;
                                 }
                                 let pool = self.pool.clone();
                                 let config = Arc::clone(&self.config);
+                                let runner = Arc::clone(&self.runner);
                                 let active_subs = Arc::clone(&self.active_subs);
                                 let reload_notify = Arc::clone(&self.reload_notify);
                                 tokio::spawn(async move {
-                                    let sub_id = sub.id.clone();
                                     tracing::info!(subscription = %sub.name, "Starting scheduled subscription sync");
-                                    match execute_subscription_sync(&pool, &config, &sub).await {
+                                    match execute_subscription_sync(&pool, &config, &runner, &active_subs, &sub).await {
                                         Ok(synced) => {
                                             tracing::info!(
                                                 subscription = %sub.name,
                                                 synced_count = synced.len(),
                                                 "Scheduled subscription sync succeeded"
+                                            );
+                                        }
+                                        Err(AppError::Conflict(_)) => {
+                                            tracing::warn!(
+                                                subscription = %sub.name,
+                                                "Skipping scheduled subscription sync because another sync acquired the lock"
                                             );
                                         }
                                         Err(e) => {
@@ -146,7 +154,6 @@ impl CronScheduler {
                                             );
                                         }
                                     }
-                                    active_subs.remove(&sub_id);
                                     reload_notify.notify_one();
                                 });
                             }

@@ -5,7 +5,7 @@ import {
   DownloadOutlined,
   StopOutlined
 } from '@ant-design/icons';
-import { api } from '../lib/api';
+import { api, ApiError } from '../lib/api';
 import { copyText, formatDuration, renderAnsiLine } from '../lib/ansi';
 import { connectRunLogs } from '../lib/ws';
 
@@ -54,6 +54,7 @@ export default function LogDrawer({
   const [durationMs, setDurationMs] = useState<number | null>(null);
   const [autoScroll, setAutoScroll] = useState(true);
   const [killing, setKilling] = useState(false);
+  const [downloading, setDownloading] = useState(false);
 
   const autoScrollRef = useRef(autoScroll);
   autoScrollRef.current = autoScroll;
@@ -142,17 +143,16 @@ export default function LogDrawer({
     else message.error('复制失败，请手动选中复制');
   };
 
-  const handleDownload = () => {
-    if (!runId) return;
-    const blob = new Blob([lines.map((l) => l.raw).join('\n')], {
-      type: 'text/plain;charset=utf-8'
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `seiryu-${runId.slice(0, 13)}.log`;
-    a.click();
-    URL.revokeObjectURL(url);
+  const handleDownload = async () => {
+    if (!runId || downloading) return;
+    setDownloading(true);
+    try {
+      await api.downloadRunLog(runId, `seiryu-${runId.slice(0, 13)}.log`);
+    } catch (err) {
+      message.error(err instanceof ApiError ? err.message : '下载完整日志失败');
+    } finally {
+      setDownloading(false);
+    }
   };
 
   return (
@@ -179,7 +179,7 @@ export default function LogDrawer({
           <Button size="small" icon={<CopyOutlined />} onClick={handleCopy}>
             复制
           </Button>
-          <Button size="small" icon={<DownloadOutlined />} onClick={handleDownload}>
+          <Button size="small" loading={downloading} icon={<DownloadOutlined />} onClick={handleDownload}>
             下载
           </Button>
           {status === 'running' && (

@@ -1,8 +1,8 @@
-use std::collections::VecDeque;
 use std::io::SeekFrom;
 
 use axum::{
     Json,
+    body::{Body, Bytes},
     extract::{
         Path, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -10,14 +10,14 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::broadcast::error::RecvError;
 
 const WS_REPLAY_MAX_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB
 const WS_REPLAY_MAX_LINES: usize = 4_000;
-const WS_DEDUP_TAIL: usize = 16;
+const LOG_STREAM_CHUNK_BYTES: usize = 16 * 1024;
 
 use crate::AppState;
 use crate::core::log_hub::LogEvent;
@@ -100,16 +100,36 @@ pub async fn get_run_log(
         .ok_or_else(|| AppError::NotFound(format!("Run not found: {run_id}")))?;
 
     let abs = state.config.data_dir.join(&run.log_path);
-    let content = match tokio::fs::read_to_string(&abs).await {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+    let file = match tokio::fs::File::open(&abs).await {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                Body::empty(),
+            )
+                .into_response());
+        }
         Err(e) => return Err(AppError::Io(e)),
     };
+
+    let chunk_stream = stream::try_unfold(
+        (file, vec![0u8; LOG_STREAM_CHUNK_BYTES]),
+        |(mut file, mut buf)| async move {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                Ok::<_, std::io::Error>(None)
+            } else {
+                let chunk = Bytes::copy_from_slice(&buf[..n]);
+                Ok(Some((chunk, (file, buf))))
+            }
+        },
+    );
 
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-        content,
+        Body::from_stream(chunk_stream),
     )
         .into_response())
 }
@@ -143,12 +163,19 @@ async fn handle_ws_stream(socket: WebSocket, state: AppState, run: TaskRun) {
     let mut rx = state.log_hub.subscribe(&run.id);
 
     let abs_log = state.config.data_dir.join(&run.log_path);
-    let mut skip_tail: VecDeque<String> = VecDeque::with_capacity(WS_DEDUP_TAIL);
-    if let Ok((tail_lines, truncated)) =
-        read_log_tail(&abs_log, WS_REPLAY_MAX_BYTES, WS_REPLAY_MAX_LINES).await
+    let mut replayed_through_seq: u64 = 0;
+    if let Ok((tail_lines, truncated, total_complete_lines)) = read_log_tail(
+        &abs_log,
+        WS_REPLAY_MAX_BYTES,
+        WS_REPLAY_MAX_LINES,
+        rx.is_some(),
+    )
+    .await
     {
+        replayed_through_seq = total_complete_lines;
         if truncated {
             let notice = LogEvent::Log {
+                seq: None,
                 stream: "system".to_string(),
                 line: "[seiryu] 日志较大，仅回放尾部内容（完整内容请下载查看）".to_string(),
                 ts: String::new(),
@@ -159,12 +186,15 @@ async fn handle_ws_stream(socket: WebSocket, state: AppState, run: TaskRun) {
                 }
             }
         }
-        for line in tail_lines {
-            if skip_tail.len() == WS_DEDUP_TAIL {
-                skip_tail.pop_front();
-            }
-            skip_tail.push_back(line.clone());
+        let first_seq = total_complete_lines.saturating_sub(tail_lines.len() as u64) + 1;
+        for (idx, line) in tail_lines.into_iter().enumerate() {
+            let seq = if idx < total_complete_lines as usize {
+                Some(first_seq + idx as u64)
+            } else {
+                None
+            };
             let evt = LogEvent::Log {
+                seq,
                 stream: "stdout".to_string(),
                 line,
                 ts: String::new(),
@@ -204,12 +234,11 @@ async fn handle_ws_stream(socket: WebSocket, state: AppState, run: TaskRun) {
             msg = broadcast_rx.recv() => {
                 match msg {
                     Ok(event) => {
-                        if let LogEvent::Log { ref line, .. } = event {
-                            if let Some(pos) = skip_tail.iter().position(|s| s == line) {
-                                skip_tail.remove(pos);
+                        if let LogEvent::Log { seq: Some(seq), .. } = event {
+                            if seq <= replayed_through_seq {
                                 continue;
                             }
-                            skip_tail.clear();
+                            replayed_through_seq = seq;
                         }
                         let is_status = matches!(event, LogEvent::Status { .. });
                         if let Ok(payload) = serde_json::to_string(&event) {
@@ -224,6 +253,7 @@ async fn handle_ws_stream(socket: WebSocket, state: AppState, run: TaskRun) {
                     }
                     Err(RecvError::Lagged(n)) => {
                         let warn = LogEvent::Log {
+                            seq: None,
                             stream: "system".to_string(),
                             line: format!("[seiryu] skipped {n} log lines due to slow consumer"),
                             ts: chrono::Utc::now().to_rfc3339(),
@@ -275,17 +305,43 @@ async fn read_log_tail(
     path: &std::path::Path,
     max_bytes: u64,
     max_lines: usize,
-) -> std::io::Result<(Vec<String>, bool)> {
+    complete_lines_only: bool,
+) -> std::io::Result<(Vec<String>, bool, u64)> {
     let mut file = tokio::fs::File::open(path).await?;
-    let len = file.metadata().await?.len();
-    let mut truncated = false;
-    if len > max_bytes {
-        file.seek(SeekFrom::End(-(max_bytes as i64))).await?;
-        truncated = true;
+    let mut scan_buf = [0u8; LOG_STREAM_CHUNK_BYTES];
+    let mut total_bytes: u64 = 0;
+    let mut complete_lines: u64 = 0;
+    let mut last_nl_end: u64 = 0;
+
+    loop {
+        let n = file.read(&mut scan_buf).await?;
+        if n == 0 {
+            break;
+        }
+        for (i, &b) in scan_buf[..n].iter().enumerate() {
+            if b == b'\n' {
+                complete_lines += 1;
+                last_nl_end = total_bytes + i as u64 + 1;
+            }
+        }
+        total_bytes += n as u64;
     }
-    let cap = len.min(max_bytes) as usize;
-    let mut buf = Vec::with_capacity(cap);
-    file.read_to_end(&mut buf).await?;
+
+    let effective_len = if complete_lines_only {
+        last_nl_end
+    } else {
+        total_bytes
+    };
+    if effective_len == 0 {
+        return Ok((Vec::new(), false, complete_lines));
+    }
+
+    let start = effective_len.saturating_sub(max_bytes);
+    let mut truncated = start > 0;
+    let to_read = effective_len - start;
+    file.seek(SeekFrom::Start(start)).await?;
+    let mut buf = Vec::with_capacity(to_read as usize);
+    (&mut file).take(to_read).read_to_end(&mut buf).await?;
 
     let slice = if truncated {
         if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
@@ -297,14 +353,24 @@ async fn read_log_tail(
         &buf[..]
     };
 
-    let text = String::from_utf8_lossy(slice);
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut lines: Vec<String> = if slice.is_empty() {
+        Vec::new()
+    } else {
+        let body = slice.strip_suffix(b"\n").unwrap_or(slice);
+        body.split(|&b| b == b'\n')
+            .map(|raw| {
+                let trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
+                String::from_utf8_lossy(trimmed).into_owned()
+            })
+            .collect()
+    };
+
     if lines.len() > max_lines {
         let drop_n = lines.len() - max_lines;
         lines.drain(..drop_n);
         truncated = true;
     }
-    Ok((lines, truncated))
+    Ok((lines, truncated, complete_lines))
 }
 
 #[cfg(test)]
@@ -318,12 +384,19 @@ mod tests {
         let content: String = (1..=200).map(|i| format!("line-{i:04}\n")).collect();
         tokio::fs::write(&path, content.as_bytes()).await.unwrap();
 
-        let (lines, truncated) = read_log_tail(&path, 128, 5).await.unwrap();
+        let (lines, truncated, total) = read_log_tail(&path, 128, 5, true).await.unwrap();
         assert!(truncated);
+        assert_eq!(total, 200);
         assert_eq!(lines, vec!["line-0196", "line-0197", "line-0198", "line-0199", "line-0200"]);
 
-        let (all, trunc_small) = read_log_tail(&path, 65_536, 500).await.unwrap();
+        let (all, trunc_small, total_small) = read_log_tail(&path, 65_536, 500, true).await.unwrap();
         assert!(!trunc_small);
+        assert_eq!(total_small, 200);
         assert_eq!(all.len(), 200);
+
+        tokio::fs::write(&path, b"first\n\npartial").await.unwrap();
+        let (live_lines, _, live_total) = read_log_tail(&path, 65_536, 500, true).await.unwrap();
+        assert_eq!(live_total, 2);
+        assert_eq!(live_lines, vec!["first", ""]);
     }
 }
